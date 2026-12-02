@@ -4,6 +4,8 @@ import schema0001 from "../migrations/0001_initial_schema.sql";
 import schema0002 from "../migrations/0002_recipes.sql";
 import schema0003 from "../migrations/0003_ingredient_conversions.sql";
 import schema0004 from "../migrations/0004_mvp_core.sql";
+import schema0005 from "../migrations/0005_e2_ingredients.sql";
+import schema0006 from "../migrations/0006_nutrition.sql";
 
 const BASE_URL = "http://viandas-pro.test";
 
@@ -18,6 +20,7 @@ const BASE_URL = "http://viandas-pro.test";
  * abortó a mitad de camino.
  */
 const TABLES_IN_DROP_ORDER = [
+  "ingredient_nutrition",
   "_migration_guards",
   "sale_line_components",
   "sale_lines",
@@ -133,6 +136,8 @@ async function applySchema(): Promise<void> {
   await applySql(schema0002);
   await applySql(schema0003);
   await applySql(schema0004);
+  await applySql(schema0005);
+  await applySql(schema0006);
 }
 
 async function api(path: string, init?: RequestInit): Promise<Response> {
@@ -161,6 +166,13 @@ async function createIngredient(
     expirationDate: "2026-12-10",
     minStock: 2,
     gramsPerUnit: null,
+    nutrition: {
+      kcalPer100g: 165,
+      proteinGPer100g: 31,
+      carbsGPer100g: 0,
+      fatGPer100g: 3.6,
+    },
+    gramsPerMl: null,
     ...overrides,
   });
 
@@ -301,6 +313,13 @@ describe("API de ingredientes", () => {
       totalCost: 1000,
       purchaseDate: "2026-12-01",
       minStock: 0,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
     });
 
     expect(response.status).toBe(400);
@@ -317,6 +336,13 @@ describe("API de ingredientes", () => {
       unit: "kg",
       totalCost: 1000,
       minStock: 0,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
     });
 
     expect(response.status).toBe(400);
@@ -331,6 +357,13 @@ describe("API de ingredientes", () => {
       totalCost: 6000,
       purchaseDate: "2026-12-01",
       minStock: 6,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
       gramsPerUnit: 0,
     });
 
@@ -416,6 +449,13 @@ describe("API de ingredientes: stock por lote y redondeo (etapa E1)", () => {
       totalCost: 5000,
       purchaseDate: "2026-12-01",
       minStock: 0,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
     });
 
     expect(response.status).toBe(400);
@@ -436,6 +476,13 @@ describe("API de ingredientes: stock por lote y redondeo (etapa E1)", () => {
       totalCost: 500,
       purchaseDate: "2026-12-01",
       minStock: 0,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
     });
 
     expect(response.status).toBe(400);

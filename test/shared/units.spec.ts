@@ -6,7 +6,9 @@ import {
   getRecipeEntryUnitLabel,
   isIngredientUnit,
   roundQuantity,
+  toGrams,
   toInventoryQuantity,
+  type GramsConversionResult,
   type IngredientUnit,
   type RecipeEntryUnit,
   type UnitConversionResult,
@@ -21,6 +23,9 @@ import {
  *   inventario). Acá se fija la conversión que la UI y los costos deben usar.
  * - E4: un ingrediente en `unidades` sin `gramsPerUnit` aportaba costo 0 en
  *   silencio. Acá se exige `MISSING_GRAMS_PER_UNIT`, nunca un 0 implícito.
+ *
+ * `toGrams` es la otra conversión del módulo: la base de la nutrición, que no
+ * redondea y por eso acepta cantidades chicas que `toInventoryQuantity` rechaza.
  */
 
 /** Desenvuelve un resultado esperado como válido, o falla mostrando el error. */
@@ -48,6 +53,28 @@ function expectError(result: UnitConversionResult): UnitErrorCode {
 /** Fuerza un valor arbitrario donde se espera un número (entradas del usuario). */
 function asQuantity(value: unknown): number {
   return value as number;
+}
+
+/** Desenvuelve un resultado en gramos esperado como válido. */
+function expectGramsOk(result: GramsConversionResult): number {
+  if (!result.ok) {
+    throw new Error(
+      `Se esperaban gramos y falló con ${result.error.code}: ${result.error.message}`
+    );
+  }
+
+  return result.grams;
+}
+
+/** Devuelve el código de error de un resultado en gramos esperado como inválido. */
+function expectGramsError(result: GramsConversionResult): UnitErrorCode {
+  if (result.ok) {
+    throw new Error(
+      `Se esperaba un error de conversión y devolvió los gramos ${result.grams}.`
+    );
+  }
+
+  return result.error.code;
 }
 
 describe("getRecipeEntryUnit", () => {
@@ -296,5 +323,58 @@ describe("ida y vuelta entre unidad de receta y unidad de inventario", () => {
   it("g y ml son identidad en ambos sentidos", () => {
     expect(expectOk(toInventoryQuantity(expectOk(fromInventoryQuantity(250, "g", null)), "g", "g", null))).toBe(250);
     expect(expectOk(toInventoryQuantity(expectOk(fromInventoryQuantity(250, "ml", null)), "ml", "ml", null))).toBe(250);
+  });
+});
+
+describe("toGrams", () => {
+  it("convierte kg y g", () => {
+    expect(expectGramsOk(toGrams(1.5, "kg", null, null))).toBe(1500);
+    expect(expectGramsOk(toGrams(250, "g", null, null))).toBe(250);
+  });
+
+  it("convierte unidades con el peso por unidad", () => {
+    expect(expectGramsOk(toGrams(2, "unidades", 50, null))).toBe(100);
+  });
+
+  it("convierte ml y l con gramos por mililitro", () => {
+    expect(expectGramsOk(toGrams(200, "ml", null, 1.03))).toBeCloseTo(206, 10);
+    expect(expectGramsOk(toGrams(0.5, "l", null, 1.03))).toBeCloseTo(515, 10);
+  });
+
+  it("pide el peso por unidad", () => {
+    expect(expectGramsError(toGrams(2, "unidades", null, null))).toBe(
+      "MISSING_GRAMS_PER_UNIT"
+    );
+  });
+
+  it("pide gramos por mililitro en ml y l", () => {
+    expect(expectGramsError(toGrams(200, "ml", null, null))).toBe(
+      "MISSING_GRAMS_PER_ML"
+    );
+    expect(expectGramsError(toGrams(0.5, "l", null, null))).toBe(
+      "MISSING_GRAMS_PER_ML"
+    );
+  });
+
+  it("rechaza ratios inválidos", () => {
+    expect(expectGramsError(toGrams(2, "unidades", 0, null))).toBe(
+      "INVALID_GRAMS_PER_UNIT"
+    );
+    expect(expectGramsError(toGrams(200, "ml", null, 0))).toBe(
+      "INVALID_GRAMS_PER_ML"
+    );
+  });
+
+  it("rechaza cantidades inválidas y unidades desconocidas", () => {
+    expect(expectGramsError(toGrams(0, "g", null, null))).toBe("INVALID_QUANTITY");
+    expect(expectGramsError(toGrams(Number.NaN, "g", null, null))).toBe(
+      "INVALID_QUANTITY"
+    );
+    expect(expectGramsError(toGrams(1, "oz", null, null))).toBe("INVALID_UNIT");
+  });
+
+  it("no redondea cantidades chicas", () => {
+    expect(expectGramsOk(toGrams(0.0001, "kg", null, null))).toBeCloseTo(0.1, 10);
+    expect(expectGramsOk(toGrams(0.3333333, "g", null, null))).toBe(0.3333333);
   });
 });

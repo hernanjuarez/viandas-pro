@@ -4,13 +4,18 @@ import schema0001 from "../migrations/0001_initial_schema.sql";
 import schema0002 from "../migrations/0002_recipes.sql";
 import schema0003 from "../migrations/0003_ingredient_conversions.sql";
 import schema0004 from "../migrations/0004_mvp_core.sql";
+import schema0005 from "../migrations/0005_e2_ingredients.sql";
+import schema0006 from "../migrations/0006_nutrition.sql";
 
 /**
- * Pruebas de esquema de la migración 0004 contra la D1 efímera del plugin.
+ * Pruebas de esquema de las migraciones 0004, 0005 y 0006 contra la D1 efímera
+ * del plugin.
  *
  * Cada prueba arranca con el esquema previo (0001 + 0002 + 0003) y sin datos.
  * Las pruebas que necesitan datos viejos (backfill, normalización, guardas) los
- * insertan ANTES de aplicar 0004, que es lo que hace una base real en producción.
+ * insertan ANTES de aplicar la migración, que es lo que hace una base real en
+ * producción. Las pruebas de 0005 y 0006 parten de `applySchemaThrough0004()`
+ * para reflejar el orden real de aplicación.
  *
  * Nota: `splitStatements` y el borrado de tablas están duplicados a propósito con
  * `index.spec.ts`. Se aplican sentencia por sentencia para poder probar qué pasa
@@ -20,6 +25,7 @@ import schema0004 from "../migrations/0004_mvp_core.sql";
  */
 
 const TABLES_IN_DROP_ORDER = [
+  "ingredient_nutrition",
   "_migration_guards",
   "sale_line_components",
   "sale_lines",
@@ -158,6 +164,13 @@ async function applyBaseSchema(): Promise<void> {
   await applySql(schema0001);
   await applySql(schema0002);
   await applySql(schema0003);
+}
+
+async function applySchemaThrough0004(): Promise<void> {
+  // `beforeEach` ya aplicó 0001 + 0002 + 0003 sobre la base limpia. Volver a
+  // correr `applyBaseSchema()` acá fallaría en el `ALTER TABLE ... ADD COLUMN
+  // grams_per_unit` de 0003 (columna duplicada), así que solo falta 0004.
+  await applySql(schema0004);
 }
 
 async function tableExists(table: string): Promise<boolean> {
@@ -468,5 +481,316 @@ describe("migración 0004: guardas", () => {
       true
     );
     expect(await tableExists("productions")).toBe(true);
+  });
+});
+
+describe("migración 0005: columnas agregadas", () => {
+  it("agrega active INTEGER NOT NULL DEFAULT 1 a ingredients", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0005);
+
+    const column = (await getColumns("ingredients")).get("active");
+
+    expect(column).toBeDefined();
+    expect(column?.type).toBe("INTEGER");
+    expect(column?.notnull).toBe(1);
+    expect(String(column?.dflt_value)).toBe("1");
+  });
+
+  it("agrega grams_per_ml REAL opcional: sin default y admitiendo NULL", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0005);
+
+    const column = (await getColumns("ingredients")).get("grams_per_ml");
+
+    expect(column).toBeDefined();
+    expect(column?.type).toBe("REAL");
+    expect(column?.notnull).toBe(0);
+    expect(column?.dflt_value).toBeNull();
+  });
+
+  it("los ingredientes previos quedan activos y sin grams_per_ml", async () => {
+    await applySchemaThrough0004();
+
+    const polloId = await insertIngredient("Pollo", "kg");
+    const quesoId = await insertIngredient("Queso", "g");
+
+    await applySql(schema0005);
+
+    const { results } = await env.viandas_pro_db
+      .prepare("SELECT id, active, grams_per_ml FROM ingredients ORDER BY id")
+      .all<{ id: number; active: number; grams_per_ml: number | null }>();
+
+    expect(results).toHaveLength(2);
+    expect(results.map((row) => row.id)).toEqual([polloId, quesoId]);
+
+    for (const row of results) {
+      expect(row.active).toBe(1);
+      expect(row.grams_per_ml).toBeNull();
+    }
+  });
+});
+
+describe("migración 0005: unicidad de nombre", () => {
+  it("crea idx_ingredients_name_unique como índice único", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0005);
+
+    expect(await indexExists("idx_ingredients_name_unique")).toBe(true);
+
+    const { results } = await env.viandas_pro_db
+      .prepare("SELECT * FROM pragma_index_list('ingredients')")
+      .all<{ name: string; unique: number }>();
+
+    const index = results.find(
+      (row) => row.name === "idx_ingredients_name_unique"
+    );
+
+    expect(index).toBeDefined();
+    expect(index?.unique).toBe(1);
+  });
+
+  it("rechaza un nombre que solo difiere en mayúsculas y espacios", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0005);
+
+    await insertIngredient("Pollo", "kg");
+
+    const duplicado = env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredients (name, category, unit, min_stock)
+         VALUES ('  POLLO  ', 'Pruebas', 'kg', 0)`
+      );
+
+    await expect(duplicado.run()).rejects.toThrow(
+      /UNIQUE constraint failed/i
+    );
+  });
+
+  it("aborta sin dejar cambios si ya hay nombres repetidos", async () => {
+    await applySchemaThrough0004();
+
+    await insertIngredient("Pollo", "kg");
+    await insertIngredient("  pollo ", "g");
+
+    await expect(applySql(schema0005)).rejects.toThrow(
+      /CHECK constraint failed/i
+    );
+
+    // La guarda 0.3 corta antes de cualquier DDL.
+    expect((await getColumns("ingredients")).has("active")).toBe(false);
+    expect(await indexExists("idx_ingredients_name_unique")).toBe(false);
+
+    // La tabla centinela queda a mitad de camino: prueba de que se llegó a la
+    // guarda y no se abortó por un error de sintaxis en otra parte del archivo.
+    expect(await tableExists("_migration_guards")).toBe(true);
+
+    const row = await env.viandas_pro_db
+      .prepare("SELECT COUNT(*) AS total FROM ingredients")
+      .first<{ total: number }>();
+    expect(row?.total).toBe(2);
+  });
+
+  it("no se puede aplicar dos veces (guarda de columna ya existente)", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0005);
+
+    await expect(applySql(schema0005)).rejects.toThrow(
+      /CHECK constraint failed/i
+    );
+
+    const { results: activeColumns } = await env.viandas_pro_db
+      .prepare(
+        `SELECT name FROM pragma_table_info('ingredients') WHERE name = 'active'`
+      )
+      .all<{ name: string }>();
+    expect(activeColumns).toHaveLength(1);
+
+    const { results: indexes } = await env.viandas_pro_db
+      .prepare(
+        `SELECT name FROM pragma_index_list('ingredients')
+         WHERE name = 'idx_ingredients_name_unique'`
+      )
+      .all<{ name: string }>();
+    expect(indexes).toHaveLength(1);
+  });
+});
+
+describe("migración 0006: tabla de nutrición", () => {
+  it("crea ingredient_nutrition con sus 6 columnas y sus tipos", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    expect(await tableExists("ingredient_nutrition")).toBe(true);
+
+    const columns = await getColumns("ingredient_nutrition");
+    expect(columns.size).toBe(6);
+
+    const ingredientId = columns.get("ingredient_id");
+    expect(ingredientId?.type).toBe("INTEGER");
+    expect(ingredientId?.pk).toBe(1);
+
+    for (const name of [
+      "kcal_per_100g",
+      "protein_g_per_100g",
+      "carbs_g_per_100g",
+      "fat_g_per_100g",
+    ]) {
+      const column = columns.get(name);
+      expect(column, `falta la columna ${name}`).toBeDefined();
+      expect(column?.type).toBe("REAL");
+      expect(column?.notnull).toBe(1);
+    }
+
+    const updatedAt = columns.get("updated_at");
+    expect(updatedAt?.type).toBe("TEXT");
+    expect(updatedAt?.notnull).toBe(1);
+  });
+
+  it("no completa nutrición de los ingredientes existentes", async () => {
+    await applySchemaThrough0004();
+
+    await insertIngredient("Pollo", "kg");
+    await insertIngredient("Queso", "g");
+
+    await applySql(schema0006);
+
+    const row = await env.viandas_pro_db
+      .prepare("SELECT COUNT(*) AS total FROM ingredient_nutrition")
+      .first<{ total: number }>();
+
+    // Sin backfill: la nutrición se carga a mano después.
+    expect(row?.total).toBe(0);
+  });
+
+  it("rechaza valores negativos en kcal y en grasa", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    const ingredientId = await insertIngredient("Pollo", "kg");
+
+    const kcalNegativa = env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredient_nutrition
+           (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+         VALUES (?, -1, 20, 0, 5)`
+      )
+      .bind(ingredientId);
+
+    await expect(kcalNegativa.run()).rejects.toThrow(
+      /CHECK constraint failed/i
+    );
+
+    const grasaNegativa = env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredient_nutrition
+           (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+         VALUES (?, 100, 20, 0, -1)`
+      )
+      .bind(ingredientId);
+
+    await expect(grasaNegativa.run()).rejects.toThrow(
+      /CHECK constraint failed/i
+    );
+  });
+
+  it("acepta 0 en los cuatro campos y también valores decimales", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    const aguaId = await insertIngredient("Agua", "ml");
+    const yogurId = await insertIngredient("Yogur", "g");
+
+    const insertNutrition = (id: number, values: number[]) =>
+      env.viandas_pro_db
+        .prepare(
+          `INSERT INTO ingredient_nutrition
+             (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+           VALUES (?, ?, ?, ?, ?)`
+        )
+        .bind(id, ...values)
+        .run();
+
+    // 0 es un valor válido (no es "sin dato": eso se representa con la fila ausente).
+    await insertNutrition(aguaId, [0, 0, 0, 0]);
+    await insertNutrition(yogurId, [143.5, 12.6, 0.7, 9.5]);
+
+    const cero = await env.viandas_pro_db
+      .prepare("SELECT * FROM ingredient_nutrition WHERE ingredient_id = ?")
+      .bind(aguaId)
+      .first<{
+        kcal_per_100g: number;
+        protein_g_per_100g: number;
+        carbs_g_per_100g: number;
+        fat_g_per_100g: number;
+      }>();
+
+    expect(cero?.kcal_per_100g).toBe(0);
+    expect(cero?.protein_g_per_100g).toBe(0);
+    expect(cero?.carbs_g_per_100g).toBe(0);
+    expect(cero?.fat_g_per_100g).toBe(0);
+
+    const decimales = await env.viandas_pro_db
+      .prepare("SELECT * FROM ingredient_nutrition WHERE ingredient_id = ?")
+      .bind(yogurId)
+      .first<{
+        kcal_per_100g: number;
+        protein_g_per_100g: number;
+        carbs_g_per_100g: number;
+        fat_g_per_100g: number;
+      }>();
+
+    expect(decimales?.kcal_per_100g).toBeCloseTo(143.5, 6);
+    expect(decimales?.protein_g_per_100g).toBeCloseTo(12.6, 6);
+    expect(decimales?.carbs_g_per_100g).toBeCloseTo(0.7, 6);
+    expect(decimales?.fat_g_per_100g).toBeCloseTo(9.5, 6);
+  });
+
+  it("exige los cuatro nutrientes (NOT NULL)", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    const ingredientId = await insertIngredient("Pollo", "kg");
+
+    const sinCarbohidratos = env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredient_nutrition
+           (ingredient_id, kcal_per_100g, protein_g_per_100g, fat_g_per_100g)
+         VALUES (?, 100, 20, 5)`
+      )
+      .bind(ingredientId);
+
+    await expect(sinCarbohidratos.run()).rejects.toThrow(
+      /NOT NULL constraint failed/i
+    );
+  });
+
+  it("rechaza la nutrición de un ingrediente inexistente (FK)", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    // `PRAGMA foreign_keys` ya vale 1 en la D1 del plugin: la FK se hace cumplir
+    // sin necesidad de encenderla en la prueba.
+    const huerfana = env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredient_nutrition
+           (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+         VALUES (999, 100, 20, 0, 5)`
+      );
+
+    await expect(huerfana.run()).rejects.toThrow(
+      /FOREIGN KEY constraint failed/i
+    );
+  });
+
+  it("no se puede aplicar dos veces (guarda de tabla ya existente)", async () => {
+    await applySchemaThrough0004();
+    await applySql(schema0006);
+
+    await expect(applySql(schema0006)).rejects.toThrow(
+      /CHECK constraint failed/i
+    );
+
+    expect(await tableExists("ingredient_nutrition")).toBe(true);
   });
 });

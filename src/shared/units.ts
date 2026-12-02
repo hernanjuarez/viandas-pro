@@ -6,9 +6,14 @@
  * se escribe en una receta y la cantidad que se guarda en el inventario.
  *
  * Qué NO hace: no calcula costos ni consume stock. Tampoco decide qué ingrediente
- * usar: recibe la unidad y, si hace falta, el peso por unidad ya cargado. El
- * llamador valida los datos de negocio; acá solo se rechazan cantidades o
- * unidades imposibles y se devuelve un error accionable, no una excepción.
+ * usar: recibe la unidad y, si hace falta, el peso por unidad o los gramos por
+ * mililitro ya cargados. El llamador valida los datos de negocio; acá solo se
+ * rechazan cantidades o unidades imposibles y se devuelve un error accionable,
+ * no una excepción.
+ *
+ * `toGrams` es la única conversión a gramos (la usa nutrición). A diferencia de
+ * `toInventoryQuantity`, no redondea: la nutrición se calcula con precisión
+ * completa y una cantidad chica sigue siendo válida.
  */
 
 import { roundToDecimals } from "./money";
@@ -94,6 +99,8 @@ export type UnitErrorCode =
   | "INCOMPATIBLE_UNITS"
   | "MISSING_GRAMS_PER_UNIT"
   | "INVALID_GRAMS_PER_UNIT"
+  | "MISSING_GRAMS_PER_ML"
+  | "INVALID_GRAMS_PER_ML"
   | "QUANTITY_TOO_SMALL";
 
 export type UnitConversionError = {
@@ -103,6 +110,10 @@ export type UnitConversionError = {
 
 export type UnitConversionResult =
   | { ok: true; quantity: number }
+  | { ok: false; error: UnitConversionError };
+
+export type GramsConversionResult =
+  | { ok: true; grams: number }
   | { ok: false; error: UnitConversionError };
 
 const INVALID_QUANTITY_MESSAGE =
@@ -115,6 +126,10 @@ const MISSING_GRAMS_PER_UNIT_MESSAGE =
   "Falta el peso por unidad del ingrediente. Cargalo para poder calcular el costo.";
 const INVALID_GRAMS_PER_UNIT_MESSAGE =
   "El peso por unidad tiene que ser mayor que cero.";
+const MISSING_GRAMS_PER_ML_MESSAGE =
+  "Falta la cantidad de gramos por mililitro del ingrediente. Cargala para poder calcular la nutrición.";
+const INVALID_GRAMS_PER_ML_MESSAGE =
+  "Los gramos por mililitro tienen que ser mayores que cero.";
 const QUANTITY_TOO_SMALL_MESSAGE =
   "La cantidad es demasiado chica: al redondear queda en cero. Usá una cantidad mayor.";
 
@@ -134,28 +149,54 @@ function isValidQuantity(quantity: unknown): quantity is number {
 
 function resolveGramsPerUnit(
   gramsPerUnit: number | null
-): { ok: true; value: number } | { ok: false; result: UnitConversionResult } {
+): { ok: true; value: number } | { ok: false; error: UnitConversionError } {
   if (gramsPerUnit === null || gramsPerUnit === undefined) {
     return {
       ok: false,
-      result: failure(
-        "MISSING_GRAMS_PER_UNIT",
-        MISSING_GRAMS_PER_UNIT_MESSAGE
-      ),
+      error: {
+        code: "MISSING_GRAMS_PER_UNIT",
+        message: MISSING_GRAMS_PER_UNIT_MESSAGE,
+      },
     };
   }
 
   if (!Number.isFinite(gramsPerUnit) || gramsPerUnit <= 0) {
     return {
       ok: false,
-      result: failure(
-        "INVALID_GRAMS_PER_UNIT",
-        INVALID_GRAMS_PER_UNIT_MESSAGE
-      ),
+      error: {
+        code: "INVALID_GRAMS_PER_UNIT",
+        message: INVALID_GRAMS_PER_UNIT_MESSAGE,
+      },
     };
   }
 
   return { ok: true, value: gramsPerUnit };
+}
+
+function resolveGramsPerMl(
+  gramsPerMl: number | null
+): { ok: true; value: number } | { ok: false; error: UnitConversionError } {
+  if (gramsPerMl === null || gramsPerMl === undefined) {
+    return {
+      ok: false,
+      error: {
+        code: "MISSING_GRAMS_PER_ML",
+        message: MISSING_GRAMS_PER_ML_MESSAGE,
+      },
+    };
+  }
+
+  if (!Number.isFinite(gramsPerMl) || gramsPerMl <= 0) {
+    return {
+      ok: false,
+      error: {
+        code: "INVALID_GRAMS_PER_ML",
+        message: INVALID_GRAMS_PER_ML_MESSAGE,
+      },
+    };
+  }
+
+  return { ok: true, value: gramsPerMl };
 }
 
 function finish(quantity: number): UnitConversionResult {
@@ -207,9 +248,11 @@ export function toInventoryQuantity(
       if (ingredientUnit === "unidades") {
         const grams = resolveGramsPerUnit(gramsPerUnit);
 
-        return grams.ok
-          ? finish(quantity / grams.value)
-          : grams.result;
+        if (!grams.ok) {
+          return { ok: false, error: grams.error };
+        }
+
+        return finish(quantity / grams.value);
       }
 
       return failure("INCOMPATIBLE_UNITS", INCOMPATIBLE_UNITS_MESSAGE);
@@ -267,3 +310,67 @@ export function fromInventoryQuantity(
       return finish(quantity);
   }
 }
+
+/**
+ * Convierte una cantidad en la unidad del ingrediente a gramos, que es la base
+ * de la nutrición (siempre por 100 g).
+ *
+ * Reglas:
+ * - `kg` → `quantity × 1000`; `g` → `quantity`.
+ * - `unidades` → exige `gramsPerUnit` (peso de una unidad en gramos).
+ * - `ml` → exige `gramsPerMl`; `l` → exige `gramsPerMl` y multiplica por 1000.
+ *
+ * No redondea y no rechaza cantidades chicas: a diferencia de
+ * `toInventoryQuantity`, acá la precisión importa (0.0001 kg son 0.1 g
+ * válidos). Una cantidad o unidad imposible, o un dato faltante, se devuelve
+ * como error tipado con mensaje en español; nunca como excepción.
+ */
+export function toGrams(
+  quantity: number,
+  unit: string,
+  gramsPerUnit: number | null,
+  gramsPerMl: number | null
+): GramsConversionResult {
+  if (!isValidQuantity(quantity)) {
+    return { ok: false, error: { code: "INVALID_QUANTITY", message: INVALID_QUANTITY_MESSAGE } };
+  }
+
+  if (!isIngredientUnit(unit)) {
+    return { ok: false, error: { code: "INVALID_UNIT", message: INVALID_UNIT_MESSAGE } };
+  }
+
+  switch (unit) {
+    case "kg":
+      return { ok: true, grams: quantity * GRAMS_PER_UNIT_FACTOR };
+    case "g":
+      return { ok: true, grams: quantity };
+    case "unidades": {
+      const perUnit = resolveGramsPerUnit(gramsPerUnit);
+
+      if (!perUnit.ok) {
+        return { ok: false, error: perUnit.error };
+      }
+
+      return { ok: true, grams: quantity * perUnit.value };
+    }
+    case "ml": {
+      const perMl = resolveGramsPerMl(gramsPerMl);
+
+      if (!perMl.ok) {
+        return { ok: false, error: perMl.error };
+      }
+
+      return { ok: true, grams: quantity * perMl.value };
+    }
+    case "l": {
+      const perMl = resolveGramsPerMl(gramsPerMl);
+
+      if (!perMl.ok) {
+        return { ok: false, error: perMl.error };
+      }
+
+      return { ok: true, grams: quantity * GRAMS_PER_UNIT_FACTOR * perMl.value };
+    }
+  }
+}
+
