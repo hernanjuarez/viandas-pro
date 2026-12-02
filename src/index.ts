@@ -1,4 +1,7 @@
 
+import { roundMoney, roundUnitCost } from "./shared/money";
+import { isIngredientUnit, roundQuantity } from "./shared/units";
+
 type IngredientRow = {
   id: number;
   name: string;
@@ -26,6 +29,7 @@ type LotRow = {
   id: number;
   ingredient_id: number;
   quantity: number;
+  remaining_quantity: number;
   unit_cost: number;
   supplier: string | null;
   purchase_date: string;
@@ -74,6 +78,7 @@ export default {
               .map((lot) => ({
                 id: lot.id,
                 quantity: lot.quantity,
+                remainingQuantity: lot.remaining_quantity,
                 unitCost: lot.unit_cost,
                 supplier: lot.supplier || "",
                 purchaseDate: lot.purchase_date,
@@ -130,6 +135,24 @@ export default {
             return json({ error: "Revisá los datos de la compra." }, 400);
           }
 
+          // La cantidad se guarda con 3 decimales; si es tan chica que redondea
+          // a cero, no hay stock posible y se rechaza antes de escribir nada.
+          const lotQuantity = roundQuantity(quantity);
+
+          if (lotQuantity <= 0) {
+            return json(
+              {
+                error:
+                  "La cantidad es demasiado chica: al redondear queda en cero. Usá una cantidad mayor.",
+              },
+              400
+            );
+          }
+
+          // El importe se normaliza a 2 decimales antes de calcular el costo
+          // unitario (D3: dinero a 2 decimales, costos unitarios a 6).
+          const lotTotalCost = roundMoney(totalCost);
+
           let ingredientId: number;
 
           // Compra de un ingrediente existente
@@ -171,6 +194,18 @@ export default {
               );
             }
 
+            const unit = data.unit;
+
+            if (!isIngredientUnit(unit)) {
+              return json(
+                {
+                  error:
+                    "La unidad no es válida. Usá kg, g, l, ml o unidades.",
+                },
+                400
+              );
+            }
+
             if (
               gramsPerUnit !== null &&
               (!Number.isFinite(gramsPerUnit) || gramsPerUnit <= 0)
@@ -190,7 +225,7 @@ export default {
               .bind(
                 data.name.trim(),
                 data.category,
-                data.unit,
+                unit,
                 minStock,
                 gramsPerUnit
               )
@@ -199,17 +234,20 @@ export default {
             ingredientId = Number(ingredientResult.meta.last_row_id);
           }
 
-          // Registrar la compra como un lote independiente
+          // Registrar la compra como un lote independiente.
+          // `remaining_quantity` nace igual a `quantity`: el stock se calcula
+          // con ese campo y el DEFAULT 0 dejaría la compra sin stock.
           await env.viandas_pro_db
             .prepare(
               `INSERT INTO ingredient_lots
-               (ingredient_id, quantity, unit_cost, supplier, purchase_date, expiration_date)
-               VALUES (?, ?, ?, ?, ?, ?)`
+               (ingredient_id, quantity, remaining_quantity, unit_cost, supplier, purchase_date, expiration_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(
               ingredientId,
-              quantity,
-              totalCost / quantity,
+              lotQuantity,
+              lotQuantity,
+              roundUnitCost(lotTotalCost / lotQuantity),
               data.supplier?.trim() || null,
               data.purchaseDate,
               data.expirationDate || null
@@ -323,6 +361,19 @@ export default {
                 400
               );
             }
+
+            // Las cantidades se guardan en la unidad del ingrediente, con
+            // hasta 3 decimales. Si una cantidad se redondea a cero se
+            // rechaza en vez de guardar un ingrediente que no aporta nada.
+            if (roundQuantity(Number(item.quantity)) <= 0) {
+              return json(
+                {
+                  error:
+                    "Una de las cantidades es demasiado chica para la unidad del ingrediente. Revisala e intentá de nuevo.",
+                },
+                400
+              );
+            }
           }
 
           const recipeResult = await env.viandas_pro_db
@@ -345,7 +396,7 @@ export default {
               .bind(
                 recipeId,
                 Number(item.ingredientId),
-                Number(item.quantity)
+                roundQuantity(Number(item.quantity))
               )
               .run();
           }

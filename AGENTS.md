@@ -1,15 +1,451 @@
-# Cloudflare Workers
+# Viandas Pro — Contexto del proyecto y reglas de desarrollo
+
+> Fuente de verdad para cualquier agente o desarrollador que trabaje en este repositorio.
+> Última actualización: 2026-12-01 (cierre de E0 y E1 sobre la auditoría de `ec183be`).
+> Si una decisión de producto cambia, actualizar este archivo antes de programar.
+
+---
+
+## 1. Qué es Viandas Pro
+
+Aplicación web para administrar un emprendimiento de viandas. Debe ser **simple e intuitiva para una persona sin conocimientos técnicos**: pocos pasos, textos claros en español (es-AR), errores explicados en lenguaje cotidiano y sin acciones peligrosas sin confirmación.
+
+Stack:
+
+- Frontend: React 19 + Vite + TypeScript (sin router; navegación por estado).
+- Backend: un único Cloudflare Worker (`src/index.ts`) como API.
+- Base de datos: Cloudflare D1 (`viandas_pro_db`).
+- Tests: Vitest + `@cloudflare/vitest-plugin`.
+- Moneda: ARS. Idioma: español rioplatense.
+
+Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con costo por porción, producción con descuento automático, stock de viandas, ventas individuales y packs personalizados, descartes, ingresos/costos/ganancias y dashboard básico.
+
+---
+
+## 2. Estado actual verificado
+
+> Actualizado el **2026-12-01** al cerrar **E0** y **E1**. La auditoría original se hizo sobre el commit `ec183be`; los cambios de E0 y E1 están en el árbol de trabajo y **todavía no se commitearon**.
+
+### 2.1 Lo que funciona hoy
+
+| Módulo | Estado | Evidencia |
+|---|---|---|
+| Ingredientes e inventario | Funcional | `GET/POST /api/ingredients` (`src/index.ts`); stock físico, disponible y vencido, costo promedio ponderado por `remaining_quantity`, valor de inventario y detalle de lotes (`src/App.tsx`) |
+| Compras | Funcional | Cada compra crea un lote con `remaining_quantity = quantity` y `unit_cost = total / cantidad` redondeado a 6 decimales; modal con confirmación |
+| Recetas | Alta + listado | `GET/POST /api/recipes`; el formulario pide gramos, mililitros o unidades, convierte a la unidad del ingrediente y muestra costo total y por vianda con el promedio del stock |
+| Módulos compartidos | Funcional y testeado | `src/shared/money.ts`, `units.ts`, `fifo.ts`, `costs.ts`, `dates.ts` |
+| Esquema del MVP | Aplicado en local | `migrations/0001`–`0004`; `0004_mvp_core.sql` crea producción, ventas, componentes y descartes |
+| Estados de carga / error | Funcional | Banner de carga, vacío y error con reintento (`src/App.tsx`) |
+| Navegación / diseño | Shell visual | Menú 1.0; secciones fuera de alcance deshabilitadas |
+
+### 2.2 Resuelto desde la auditoría
+
+| # | Problema original | Cómo quedó | Etapa |
+|---|---|---|---|
+| E1 | `0003` duplicaba el `ALTER TABLE ... grams_per_unit` de `0001` | Se quitó de `0001` (única excepción append-only documentada); una base nueva migra 0001→0004 sin errores | E0 |
+| E2 | Costo por porción sin conversión de unidades | El cálculo usa `computeRecipeCost` y la conversión de `src/shared/units.ts` | E1 |
+| E3 | Las recetas no se listaban | Se listan nombre, rinde y cantidad de ingredientes; falta detalle y edición (E3 del roadmap) | E0 |
+| E4 | Ingrediente en `unidades` sin `gramsPerUnit` daba costo 0 en silencio | La UI muestra el motivo y la API rechaza la cantidad que redondea a 0 | E1 |
+| E5 | Secciones inertes en el menú | Menú 1.0; Proveedores, Estadísticas, Configuración, Buscar y Notificaciones ya no se muestran | E0 |
+| E6 | Dashboard con valores hardcodeados | 4 indicadores reales: ingredientes, stock bajo, recetas y valor de inventario | E0 |
+| E8 | Faltaban estilos del formulario de recetas | Estilos de formulario, resumen de costos, errores, filas clicables y botones deshabilitados | E1 |
+| E9 | Tests del template que daban 404 | Reemplazados por tests reales de la API, migraciones y módulos compartidos | E0 |
+| E10 | Errores solo en consola | Estados de carga, vacío y error visibles, con reintento | E0 |
+| E11 | Vencidos en el costo promedio y el valor | Es el comportamiento correcto según §4.2 (siguen siendo stock físico): se valorizan, no se venden y se informan por separado | E1 |
+
+### 2.3 Pendientes conocidos
+
+| # | Severidad | Problema | Etapa |
+|---|---|---|---|
+| E7 | Media | `POST /api/ingredients` y `POST /api/recipes` insertan cabecera y detalle sin `batch()` | E2 / E7 |
+| E12 | Baja | No hay unicidad de nombre de ingrediente ni aviso de duplicado | E2 |
+| N1 | Baja | El formulario de recetas no valida duplicados de ingrediente ni muestra el costo en el listado | E3 |
+| N2 | Baja | `getExpirationStatus` de la UI todavía calcula “hoy” con la hora local del navegador en vez de `todayInArgentina()` | E2 |
+
+### 2.4 Cobertura del MVP
+
+| Requisito | Cobertura |
+|---|---|
+| Ingredientes e inventario | ~85 % (falta editar/eliminar y ajustes) |
+| Compras y costos | ~60 % (sin historial global ni edición) |
+| Recetas y costo por porción | ~65 % (alta con conversión y costo correcto, listado básico; falta detalle y edición) |
+| Esquema de datos | 100 % del MVP (0001–0004; remota sin migrar) |
+| Producción y descuento de stock | 0 % |
+| Ventas individuales y packs | 0 % |
+| Ingresos, costos y ganancias | ~5 % (solo valor de inventario) |
+| Dashboard básico | ~40 % (4 indicadores reales de stock y recetas; faltan ingresos, costos, ganancia y producción) |
+
+**Conclusión:** la base técnica está lista y el inventario y las recetas ya son confiables. Falta construir el núcleo del negocio (producción → stock de viandas → venta → resultado).
+
+---
+
+## 3. Decisiones de producto confirmadas (obligatorias)
+
+### 3.1 Usuarios
+
+- Un único usuario administrador.
+- Sin colaboradores, empleados, roles ni permisos.
+- La autenticación queda para una etapa posterior.
+
+**Regla:** no agregar `user_id`, tablas de usuarios, login ni multi-tenant en el MVP 1.0. La API queda sin autenticación: no publicar la URL fuera del ámbito personal sin Cloudflare Access.
+
+### 3.2 Producción
+
+- Toda vianda se prepara a partir de una receta.
+- Primero se registra la producción.
+- Al registrar la producción se descuentan automáticamente los ingredientes utilizados.
+- La cantidad producida se suma al stock de viandas disponibles para vender.
+- Cada receta tiene una vida útil predeterminada de **5 días**, modificable al momento de producir.
+
+**Regla:** no se puede vender una vianda que no tenga una producción registrada. No existe venta de stock “suelto”. El vencimiento de la vianda se calcula desde la fecha de producción usando la vida útil de la receta, salvo que el usuario la modifique en esa producción.
+
+### 3.3 Packs
+
+- Los packs son personalizados.
+- El cliente elige libremente variedades y cantidades de viandas.
+- No se usan packs predefinidos ni catálogo de packs.
+
+**Regla:** no crear tablas de packs ni de productos. La composición del pack se guarda en la venta, como líneas de detalle con las viandas elegidas.
+
+### 3.4 Vencimientos y descartes
+
+- Los ingredientes vencidos generan alertas visibles.
+- Las viandas vencidas se marcan como no disponibles para la venta.
+- Debe existir registro de descartes con cantidad y motivo, conservando historial y reflejando la pérdida.
+- Los ingredientes vencidos no se usan silenciosamente en una producción.
+
+**Regla:** los lotes vencidos quedan excluidos del stock disponible y del consumo FIFO. La producción se bloquea si no alcanza stock no vencido. Para sacar un lote vencido del stock hay que registrar un descarte. Nunca consumir vencidos sin acción explícita del usuario.
+
+### 3.5 Costos e inventario
+
+- Promedio ponderado para valorizar el inventario.
+- FIFO para consumir primero los lotes más antiguos durante la producción.
+- Cada producción guarda su costo real.
+
+**Regla:** el costo de una vianda sale del costo real de su producción (FIFO), no del promedio actual. Los cambios futuros de precios no deben modificar ganancias históricas: precios y costos se guardan como snapshot en la venta.
+
+### 3.6 Ventas
+
+Cada venta registra:
+
+- Nombre del cliente (opcional).
+- Fecha y hora.
+- Viandas, variedades y cantidades.
+- Packs personalizados y su composición.
+- Precio cobrado.
+- Costo y ganancia.
+- Forma de pago.
+- Canal de venta.
+
+**Regla:** toda venta descuenta stock de viandas. El costo se toma de las producciones consumidas al momento de la venta y queda guardado en la venta; la ganancia es `precio cobrado - costo` y no se recalcula después.
+
+**Cancelación de ventas:** queda **fuera de la versión 1.0**. No se implementa anulación, devolución ni restauración automática de stock.
+
+### 3.7 Edición, duplicados y bajas
+
+- Se pueden editar ingredientes y recetas.
+- Se evitan duplicados mediante avisos al usuario (nombre repetido).
+- Se pueden borrar registros **sin historial asociado**.
+- Los registros con movimientos se conservan para proteger el historial y se desactivan (baja lógica) para que no se usen en nuevas operaciones.
+
+**Regla:** nunca borrar físicamente un ingrediente o una receta que tenga compras, producciones o ventas asociadas. La UI debe explicar por qué no se puede borrar y ofrecer desactivarlo.
+
+### 3.8 Menú de la versión 1.0
+
+El menú tendrá únicamente:
+
+1. Dashboard
+2. Ingredientes
+3. Recetas
+4. Producción
+5. Ventas
+6. Descartes
+
+**Regla:** Proveedores, Estadísticas y Configuración quedan ocultos en 1.0. No mostrar accesos, botones ni pantallas para esos módulos.
+
+### 3.9 Decisiones técnicas confirmadas (E0–E1)
+
+| # | Decisión |
+|---|---|
+| D1 | Ninguna etapa se cierra solo porque pasan los tests: hace falta verificación visual en el navegador con el usuario. |
+| D2 | La pantalla de recetas se corrige en E1 (no se espera a E3): unidad de carga, conversión y costo por porción. |
+| D3 | Importes a 2 decimales; costos unitarios (ratios $/kg, $/unidad) a 6 decimales. |
+| D4 | Un lote vence al finalizar su fecha: si vence hoy, todavía sirve. “Hoy” se calcula siempre en `America/Argentina/Buenos_Aires`. |
+| D5 | Los ingredientes medidos en `unidades` se cargan y se piden en unidades; `gramsPerUnit` queda para interpretar datos viejos. |
+| D6 | Una migración se aplica a la base local solo con copia aislada validada y respaldo verificado por hash; después se comparan los datos antes/después. |
+| D7 | Sin `ROUND` dentro de las migraciones y sin triggers: el redondeo vive en `src/shared/` y en la API. |
+| D8 | El residuo de redondeo del FIFO se asigna al último lote consumido, para que la suma de consumos sea exacta. |
+| D9 | Los códigos de error internos van en inglés (`INSUFFICIENT_STOCK`, `QUANTITY_TOO_SMALL`); los mensajes al usuario, en español rioplatense. |
+| D10 | La UI avisa “por vencer” con 7 días de anticipación; el módulo compartido usa 3 por defecto y la UI pasa su propio umbral. |
+
+---
+
+## 4. Reglas de dominio
+
+### 4.1 Unidades y conversión
+
+- `ingredients.unit` es la unidad de inventario: `kg`, `g`, `l`, `ml`, `unidades`.
+- **Las cantidades de `recipe_ingredients` se guardan en la unidad del ingrediente.** La UI puede pedir gramos, mililitros o unidades y convierte antes de enviar.
+- `grams_per_unit` solo aplica a ingredientes en `unidades` y se usa para mostrar equivalencias y para migrar datos viejos; no debe ser obligatorio para calcular costos de recetas nuevas.
+- Toda conversión vive en una única función compartida y testeada. Prohibido duplicar la lógica de conversión en componentes.
+- Redondeo: cantidades hasta 3 decimales; dinero a 2 decimales.
+
+### 4.2 Valuación y consumo
+
+- **Stock físico** = suma de `ingredient_lots.remaining_quantity` (incluye vencidos).
+- **Stock disponible** = stock físico de lotes no vencidos.
+- **Valor de inventario** = promedio ponderado de los lotes con `remaining_quantity > 0` por su `unit_cost`.
+- **Consumo FIFO** = ordenar lotes por `purchase_date ASC, id ASC`, excluyendo vencidos.
+- El costo de producción es la suma de `remaining_quantity consumida × unit_cost` de cada lote consumido. No se usa el promedio para el costo de producción.
+- Un lote vencido sigue siendo stock físico hasta que se registre su descarte; se informa por separado.
+
+### 4.3 Producción
+
+- Entrada: receta, cantidad de porciones/viandas, fecha de producción y vida útil (5 días por defecto, editable en esa producción).
+- El vencimiento de la vianda se calcula como `fecha de producción + vida útil`.
+- Cantidad necesaria por ingrediente = `recipe_ingredients.quantity × (porciones producidas / recipe.portions)`.
+- Validar stock disponible de todos los ingredientes antes de escribir.
+- Descontar en una sola operación atómica (`batch()`): lotes consumidos + cabecera de producción + detalle de consumo.
+- Guardar `total_cost` y `cost_per_portion` en la producción.
+- La producción genera un lote de viandas con `remaining_portions` y `expiration_date`.
+
+### 4.4 Stock de viandas
+
+- El stock vendible son las porciones restantes de producciones no vencidas.
+- Consumo de viandas también FIFO: `produced_at ASC, id ASC`, excluyendo vencidas.
+- Una vianda vencida no se puede vender; debe registrarse como descarte para reflejar la pérdida.
+
+### 4.5 Descartes
+
+- Tipos: ingrediente o vianda.
+- Campos: cantidad, motivo, fecha, costo unitario y pérdida total.
+- Descuenta stock físico y disponible.
+- Historial visible y suma a las pérdidas del período.
+- Motivos sugeridos: vencido, roto/dañado, error de producción, sobrante, otro.
+
+### 4.6 Ventas y packs
+
+- La venta guarda: cliente opcional, fecha/hora, forma de pago, canal, notas, total y costo total.
+- Cada línea de venta es `vianda` o `pack`.
+- Composición: referencias a producciones concretas con cantidad y costo unitario snapshot.
+- Para una vianda individual: cantidad de viandas y precio unitario.
+- Para un pack: cantidad de packs, precio total del pack y composición por pack (variedades y cantidades).
+- El servidor asigna las producciones por FIFO; el usuario elige variedades, no lotes.
+- Si no hay stock suficiente, la venta se rechaza con detalle.
+- Formas de pago sugeridas: efectivo, transferencia, Mercado Pago, tarjeta, otro.
+- Canales sugeridos: WhatsApp, mostrador, delivery, otro.
+
+### 4.7 Dinero, fechas y zona horaria
+
+- Moneda ARS, formato `es-AR`.
+- Valores monetarios en `REAL` con redondeo a 2 decimales al escribir y al mostrar. No migrar a centavos en el MVP; dejar la mejora anotada.
+- Fechas de compra/vencimiento: `YYYY-MM-DD` (fecha local).
+- Fecha/hora de venta y producción: timestamp ISO 8601 UTC; mostrar en `America/Argentina/Buenos_Aires`.
+- “Hoy” se calcula siempre en zona horaria de Argentina, nunca con la hora del servidor sin convertir.
+
+### 4.8 Fuera de alcance de 1.0
+
+- Usuarios, roles, permisos y auditoría por usuario.
+- Proveedores como entidad (sigue siendo texto libre en el lote).
+- Órdenes de compra, facturación, impuestos y exportaciones.
+- Listas de precios, descuentos automáticos y promociones.
+- Notificaciones push, email o WhatsApp automatizado.
+- App móvil nativa, códigos de barras, lectores.
+- Multi-sucursal y multi-moneda.
+- Cancelación, anulación o devolución de ventas (fuera de 1.0).
+- Restauración automática de stock por ventas anuladas.
+
+---
+
+## 5. Modelo de datos objetivo (MVP 1.0)
+
+### 5.1 Cambios a tablas existentes
+
+| Tabla | Cambio |
+|---|---|
+| `ingredient_lots` | Agregar `remaining_quantity REAL NOT NULL` con backfill `= quantity`. El stock pasa a calcularse con este campo. |
+| `recipes` | Agregar `default_shelf_life_days INTEGER NOT NULL DEFAULT 5` y `active INTEGER NOT NULL DEFAULT 1`. |
+| `recipe_ingredients` | `quantity` pasa a expresarse en la unidad del ingrediente (ver 5.4). |
+| `ingredients` | Sin cambios de esquema; agregar validación de nombre único a nivel app (o índice único `lower(name)` si no hay duplicados). |
+
+### 5.2 Tablas nuevas
+
+**`productions`** — lote de viandas producido.
+
+- `id`, `recipe_id`, `portions`, `remaining_portions`, `produced_at`, `expiration_date`, `total_cost`, `cost_per_portion`, `notes`, `created_at`.
+
+**`production_items`** — consumo real de ingredientes.
+
+- `id`, `production_id`, `ingredient_id`, `lot_id`, `quantity`, `unit_cost`, `total_cost`.
+
+**`sales`** — cabecera de venta.
+
+- `id`, `sold_at`, `customer_name`, `payment_method`, `channel`, `notes`, `total_amount`, `total_cost`, `created_at`.
+
+**`sale_lines`** — vianda individual o pack.
+
+- `id`, `sale_id`, `kind` (`vianda` | `pack`), `description`, `quantity`, `unit_price`, `total_price`, `total_cost`.
+
+**`sale_line_components`** — composición y costo snapshot.
+
+- `id`, `sale_line_id`, `production_id`, `quantity` (por unidad vendida), `unit_cost`, `total_cost`.
+
+**`discards`** — pérdidas.
+
+- `id`, `item_type` (`ingredient` | `vianda`), `ingredient_id`, `lot_id`, `production_id`, `quantity`, `unit_cost`, `total_loss`, `reason`, `discarded_at`, `notes`.
+
+Índices mínimos: `production_items(production_id)`, `sale_lines(sale_id)`, `sale_line_components(sale_line_id)`, `discards(discarded_at)`, `productions(produced_at)`, `sales(sold_at)`.
+
+### 5.3 Invariantes
+
+1. `remaining_quantity` nunca negativo.
+2. `remaining_portions` nunca negativo.
+3. Toda producción tiene al menos un `production_item`.
+4. Toda venta tiene al menos una `sale_line` y cada línea al menos un componente.
+5. `total_cost` y `cost_per_portion` de una producción no se recalculan nunca.
+6. `total_amount` y `total_cost` de una venta son la suma de sus líneas.
+7. No se consume un lote vencido en producción.
+8. No se vende una producción vencida.
+
+### 5.4 Remediación de migraciones (E1) y normalización
+
+- Restaurar `0001_initial_schema.sql` a su contenido original **sin** el `ALTER TABLE` final, y dejar el `ALTER` únicamente en `0003`. Las bases ya migradas no se ven afectadas porque Wrangler registra el nombre del archivo; las bases nuevas dejan de fallar.
+- Antes de aplicar migraciones, revisar el estado con `wrangler d1 migrations list --local` / `--remote`.
+- `0004_mvp_core.sql` ya está **creada y aplicada en local** (2026-12-01). Hace:
+  - agrega `remaining_quantity` con backfill `= quantity`;
+  - agrega `default_shelf_life_days` (5) y `active` (1) a `recipes`;
+  - normaliza `recipe_ingredients.quantity` a unidad de ingrediente: `kg`/`l` dividir por 1000; `g`/`ml` sin cambios; `unidades` dividir por `grams_per_unit` (si falta el dato, aborta);
+  - crea las tablas e índices de 5.2.
+- Guardas de `0004` (abortan antes de cualquier DDL, con un `CHECK constraint failed: ok = 1`): columna `remaining_quantity` ya existente, unidad de ingrediente desconocida, ingrediente en `unidades` sin `grams_per_unit`, y cantidad de receta nula o ≤ 0.
+- Registro de la aplicación local: respaldo verificado por SHA-256, 30 comandos ejecutados, comparación antes/después con 19 comprobaciones sin inconsistencias y esquema idéntico al de una base nueva migrada 0001→0004.
+- En bases ya migradas no hay que tocar nada más: Wrangler registra el nombre del archivo y solo aplica lo pendiente.
+- A partir de ahora las migraciones son **append-only**: nunca editar una migración ya aplicada. Única excepción documentada: la corrección de `0001`.
+
+---
+
+## 6. API objetivo
+
+| Método y ruta | Uso |
+|---|---|
+| `GET /api/ingredients` | Listado con lotes, stock físico/disponible y alertas |
+| `POST /api/ingredients` | Alta de ingrediente con primera compra |
+| `PUT /api/ingredients/:id` | Edición de datos maestros |
+| `DELETE /api/ingredients/:id` | Baja lógica (solo sin movimientos) |
+| `POST /api/purchases` | Registrar compra sobre ingrediente existente |
+| `GET /api/purchases` | Historial de compras con filtros |
+| `GET /api/recipes` | Listado con costo por porción y disponibilidad |
+| `GET /api/recipes/:id` | Detalle: ingredientes, costo, producciones |
+| `POST /api/recipes` | Alta |
+| `PUT /api/recipes/:id` | Edición |
+| `DELETE /api/recipes/:id` | Baja lógica |
+| `GET /api/productions` | Historial de producciones |
+| `POST /api/productions` | Producir: valida stock, consume FIFO, crea lote de viandas |
+| `GET /api/viandas` | Stock vendible por variedad y vencimiento |
+| `GET /api/sales` | Historial con filtros |
+| `POST /api/sales` | Registrar venta individual o pack personalizado |
+| `GET /api/sales/:id` | Detalle con composición y ganancia |
+| `GET /api/discards` | Historial de descartes |
+| `POST /api/discards` | Registrar descarte de ingrediente o vianda |
+| `GET /api/dashboard?from=&to=` | Ingresos, costos, ganancia, producción, stock y pérdidas |
+
+Reglas de API:
+
+- Validación completa en el servidor; nunca confiar en el cliente.
+- Errores en español, con `400/404/409` según corresponda y mensaje accionable.
+- Operaciones multi-tabla con `env.viandas_pro_db.batch()`.
+- CORS: mantener para desarrollo; revisar antes de publicar.
+- No devolver datos sensibles ni stack traces.
+
+---
+
+## 7. UI objetivo
+
+| Sección | Contenido |
+|---|---|
+| Dashboard | Ingresos, costos, ganancia, margen, viandas producidas/vendidas, stock de viandas, stock bajo, vencimientos y pérdidas del período |
+| Ingredientes | Inventario, alertas, alta/edición, detalle de lotes y compras |
+| Compras | Historial y alta de compra (puede vivir dentro de Ingredientes) |
+| Recetas | Listado, detalle con ingredientes y costo por porción, alta/edición |
+| Producción | Elegir receta y cantidad, ver faltantes, confirmar, historial |
+| Ventas | Venta rápida de viandas y armado de pack personalizado, historial y detalle |
+| Descartes | Alta y historial de pérdidas |
+| Proveedores | **Oculto en 1.0** (el proveedor es texto libre en la compra) |
+| Estadísticas | **Oculto en 1.0** (el Dashboard cubre lo básico) |
+| Configuración | **Oculto en 1.0** |
+
+Reglas de UI:
+
+- Todo botón visible debe funcionar o no mostrarse. Sin secciones vacías ni placeholders.
+- Estados de carga, vacío y error visibles y en lenguaje simple.
+- Confirmación antes de acciones destructivas o que descuentan stock.
+- Formularios con etiquetas asociadas, unidades explícitas y valores sugeridos.
+- Responsive; usable desde celular.
+- Textos y moneda en es-AR.
+
+---
+
+## 8. Reglas de ingeniería
+
+1. **No programar sin autorización explícita.** Cada etapa del roadmap se aprueba antes de empezar.
+2. **No modificar migraciones aplicadas** (excepto la corrección documentada de `0001`). Todo cambio de esquema es una migración nueva.
+3. **No ejecutar migraciones ni tocar la base remota** sin pedido explícito. Para probar, usar base local.
+4. **No instalar dependencias** sin justificarlo y aprobarlo.
+5. **No commitear ni pushear** sin pedido explícito.
+6. **No exponer secretos** en código, logs, reportes ni respuestas de API.
+7. TypeScript estricto; `tsc --noEmit` debe pasar. Sin `any` innecesario.
+8. Toda lógica de dinero, unidades y FIFO debe estar en módulos compartidos y testeada.
+9. Toda escritura multi-tabla usa `batch()`. Nada de estados intermedios inconsistentes.
+10. Mantener el backend en un solo Worker, pero separar rutas y acceso a datos en módulos cuando `index.ts` supere ~400 líneas.
+11. Refactorizar `App.tsx` en componentes por sección antes de sumar Producción y Ventas.
+12. Tests obligatorios para: conversión de unidades, consumo FIFO, costo de producción, venta con pack, descarte, dashboard.
+13. Actualizar `README.md` y este archivo cuando cambie el alcance o el esquema.
+14. Ante duda de producto, preguntar antes de asumir. No inventar reglas de negocio.
+15. Avisar duplicados por nombre y nunca borrar físicamente registros con historial; usar baja lógica.
+16. No implementar cancelación, anulación ni devolución de ventas en 1.0.
+
+---
+
+## 9. Roadmap MVP 1.0
+
+| Etapa | Objetivo | Depende de | Estado |
+|---|---|---|---|
+| E0 | Estabilización: migraciones, tests, errores visibles, ocultar secciones inertes | — | ✅ Cerrada |
+| E1 | Esquema y migración `0004`, normalización de unidades, módulos compartidos de costos/FIFO | E0 | ✅ Cerrada |
+| E2 | Cierre de ingredientes y compras: edición, baja lógica, historial, consistencia de vencidos | E1 | ⏳ Próxima |
+| E3 | Cierre de recetas: listado, detalle, costo por porción correcto, edición | E2 | Pendiente |
+| E4 | Producción: validación de stock, consumo FIFO, costo real, lote de viandas | E3 | Pendiente |
+| E5 | Stock de viandas y descartes con historial y pérdidas | E4 | Pendiente |
+| E6 | Ventas individuales y packs personalizados con costo snapshot y ganancia | E5 | Pendiente |
+| E7 | Dashboard real y estadísticas básicas del período | E6 | Pendiente |
+| E8 | Refactor de UI, QA integral, datos demo, documentación y deploy | E7 | Pendiente |
+
+---
+
+## 10. Definición de terminado (por funcionalidad)
+
+- Flujo completo probado de punta a punta con datos reales de ejemplo.
+- Validaciones de servidor y mensajes de error claros.
+- Sin botones muertos ni placeholders.
+- Tests que cubren el camino feliz y al menos un caso borde.
+- `tsc --noEmit` limpio y tests en verde.
+- Funciona en desktop y celular.
+- Documentación actualizada.
+- Sin cambios de esquema fuera de migraciones nuevas.
+
+---
+
+## 11. Plataforma: Cloudflare Workers
 
 STOP. Your knowledge of Cloudflare Workers APIs and limits may be outdated. Always retrieve current documentation before any Workers, KV, R2, D1, Durable Objects, Queues, Vectorize, AI, or Agents SDK task.
 
-## Docs
+### Docs
 
 - https://developers.cloudflare.com/workers/
 - MCP: `https://docs.mcp.cloudflare.com/mcp`
 
 For all limits and quotas, retrieve from the product's `/platform/limits/` page. eg. `/workers/platform/limits`
 
-## Commands
+### Commands
 
 | Command | Purpose |
 |---------|---------|
@@ -19,7 +455,7 @@ For all limits and quotas, retrieve from the product's `/platform/limits/` page.
 
 Run `wrangler types` after changing bindings in wrangler.jsonc.
 
-## Local Explorer (Debugging & Inspection)
+### Local Explorer (Debugging & Inspection)
 
 When running `npx wrangler dev`, a Local Explorer API is available for inspecting and debugging local Workers, bindings, and storage state. The API base URL is printed in the terminal when the dev server starts.
 
@@ -40,21 +476,21 @@ If the routes above don't cover what you need, fetch the full OpenAPI schema (la
 
 Use the Local Explorer to debug issues by inspecting storage state (KV keys, D1 rows, R2 objects, DO storage), viewing Worker bindings, and querying request traces and logs captured during the dev session.
 
-## Node.js Compatibility
+### Node.js Compatibility
 
 https://developers.cloudflare.com/workers/runtime-apis/nodejs/
 
-## Errors
+### Errors
 
 - **Error 1102** (CPU/Memory exceeded): Retrieve limits from `/workers/platform/limits/`
 - **All errors**: https://developers.cloudflare.com/workers/observability/errors/
 
-## Product Docs
+### Product Docs
 
 Retrieve API references and limits from:
 `/kv/` · `/r2/` · `/d1/` · `/durable-objects/` · `/queues/` · `/vectorize/` · `/workers-ai/` · `/agents/`
 
-## Best Practices (conditional)
+### Best Practices (conditional)
 
 If the application uses Durable Objects or Workflows, refer to the relevant best practices:
 

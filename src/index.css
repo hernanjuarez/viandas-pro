@@ -143,6 +143,28 @@ a {
   font-weight: 700;
 }
 
+.nav-item-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.nav-item-disabled:hover {
+  background: transparent;
+  color: #c0d1c5;
+}
+
+.nav-badge {
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #1d3b2c;
+  color: #9fb9a8;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+
 .sidebar-bottom {
   display: flex;
   flex-direction: column;
@@ -706,6 +728,11 @@ a {
   color: #bd514a;
 }
 
+.stock-status.warning {
+  background: #fef3c7;
+  color: #92400e;
+}
+
 .inventory-empty {
   padding: 45px 20px;
   text-align: center;
@@ -729,6 +756,50 @@ a {
 
 }
 
+
+/* =================================
+   ESTADOS DE CARGA Y ERROR
+================================= */
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  background: #ffffff;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  padding: 18px 20px;
+  margin-bottom: 22px;
+  color: #34473b;
+  font-size: 13px;
+}
+
+.status-banner strong {
+  display: block;
+  margin-bottom: 4px;
+}
+
+.status-banner p {
+  margin: 0;
+  color: #849188;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.status-banner.error {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #991b1b;
+}
+
+.status-banner.error p {
+  color: #b91c1c;
+}
+
+.status-banner .secondary-button {
+  flex-shrink: 0;
+}
 
 /* =================================
    FORMULARIO DE NUEVO INGREDIENTE
@@ -876,6 +947,114 @@ a {
   font-size: 13px;
   font-weight: 600;
   cursor: pointer;
+}
+
+/* =================================
+   FORMULARIO DE RECETAS
+================================= */
+
+.form-group {
+  margin-bottom: 14px;
+}
+
+.recipe-ingredients-list {
+  margin-top: 8px;
+  padding-top: 18px;
+  border-top: 1px solid #edf0ed;
+}
+
+.recipe-ingredients-list h4 {
+  margin: 0 0 14px;
+  color: #34483b;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.recipe-ingredients-list > p {
+  margin: 0 0 14px;
+  color: #849188;
+  font-size: 13px;
+}
+
+.recipe-ingredients-list .form-group {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 14px;
+  margin-bottom: 12px;
+  border: 1px solid #edf0ed;
+  border-radius: 11px;
+  background: #fbfcfb;
+}
+
+.recipe-ingredients-list .form-group label {
+  margin-bottom: 0;
+}
+
+.recipe-ingredients-list .form-group input {
+  margin-bottom: 0;
+}
+
+.recipe-cost-summary {
+  margin: 18px 0 0;
+  padding: 16px 18px;
+  border: 1px solid #dbe9df;
+  border-radius: 12px;
+  background: #f3f8f4;
+}
+
+.recipe-cost-summary h3 {
+  margin: 0 0 12px;
+}
+
+.recipe-cost-summary p {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  color: #526158;
+  font-size: 13px;
+}
+
+.recipe-cost-summary p + p {
+  margin-top: 8px;
+}
+
+.recipe-cost-summary strong {
+  color: #2e7652;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.form-error {
+  margin: 0;
+  color: #b91c1c;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.form-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid #edf0ed;
+}
+
+.clickable-row {
+  cursor: pointer;
+}
+
+.clickable-row:hover td {
+  background: #f5f7f5;
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 @media (max-width: 600px) {

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Modelo por defecto del proyecto. Cada agente lo fija explícitamente
+  // para que un cambio de modelo de sesión no altere el equipo.
+  "model": "opencode/deepseek-v4.1-flash-free",
+
+  // Las sesiones nuevas arrancan con el orquestador.
+  // Las sesiones ya abiertas conservan su agente.
+  "default_agent": "orchestrator",
+
+  // Un subagente no puede lanzar otro subagente: la coordinación
+  // queda concentrada en el orquestador.
+  "experimental": {
+    "subagent_depth": 1
+  },
+
+  // Defensa en profundidad. Las reglas de cada agente son más estrictas:
+  // su primera regla niega todo y después habilita solo lo necesario.
+  "permissions": [
+    { "action": "shell", "resource": "git push *", "effect": "deny" },
+    { "action": "shell", "resource": "git commit *", "effect": "deny" },
+    { "action": "shell", "resource": "*--remote*", "effect": "deny" },
+    { "action": "shell", "resource": "*wrangler*deploy*", "effect": "deny" },
+    { "action": "shell", "resource": "npm run deploy*", "effect": "deny" }
+  ]
+}

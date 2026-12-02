@@ -1,27 +1,136 @@
-Viandas Pro
+# Viandas Pro
 
-Sistema de gestión gastronómica para la administración de un emprendimiento de viandas.
+Sistema de gestión para un emprendimiento de viandas: ingredientes, inventario, compras, recetas, producción, ventas y resultados del negocio.
 
-Objetivo
+> Estado: **MVP 1.0 en desarrollo**. El alcance, las decisiones de producto y las reglas de negocio están documentados en [`AGENTS.md`](./AGENTS.md), que es la fuente de verdad del proyecto.
 
-Centralizar la gestión de ingredientes, inventario, recetas, producción, proveedores y costos.
+## Tecnologías
 
-Tecnologías
+- **Frontend:** React 19 + TypeScript + Vite.
+- **Backend:** Cloudflare Workers (un único Worker como API).
+- **Base de datos:** Cloudflare D1.
+- **Tests:** Vitest con `@cloudflare/vitest-plugin`.
+- **Estilos:** CSS propio (`src/index.css`).
 
-TypeScript
+## Requisitos
 
-Cloudflare Workers
+- Node.js 20 o superior.
+- Una cuenta de Cloudflare solo para desplegar (el desarrollo es local).
+- `npm` o `pnpm`. Los ejemplos usan `npm`.
 
-Cloudflare D1
+## Instalación
 
-Wrangler
+```bash
+npm install
+```
 
-Git y GitHub
+No se requieren variables de entorno ni secretos para desarrollo local: la base D1 se crea en `.wrangler/state`.
 
-Estado del proyecto
+## Desarrollo local
 
-En desarrollo.
+```bash
+npm run dev
+```
 
-Autor
+Esto levanta Vite con el Worker y la base D1 local. La app queda disponible en la URL que imprime la terminal (habitualmente `http://localhost:5173`).
 
-Hernan Juarez
+> `npm start` ejecuta `wrangler dev` directamente. Para el frontend React se recomienda `npm run dev`, que usa el plugin de Cloudflare para Vite.
+
+### Migraciones locales
+
+La primera vez, o después de agregar una migración:
+
+```bash
+npx wrangler d1 migrations apply viandas-pro-db --local
+```
+
+Para ver el estado:
+
+```bash
+npx wrangler d1 migrations list viandas-pro-db --local
+```
+
+> **Seguridad de datos:** antes de aplicar migraciones, hacé una copia de `.wrangler/state/v3/d1` (desarrollo local) o un backup de D1 (remoto). No edites migraciones ya aplicadas: agregá un archivo nuevo en `migrations/`.
+
+### Base de datos remota
+
+Solo cuando corresponda desplegar y con backup previo:
+
+```bash
+npx wrangler d1 migrations apply viandas-pro-db --remote
+```
+
+No ejecutes comandos `--remote` sin autorización explícita.
+
+## Pruebas y verificación
+
+```bash
+# Tests (una sola corrida)
+npm test -- --run
+
+# Typecheck
+npx tsc --noEmit
+
+# Build de producción
+npm run build
+```
+
+Los tests levantan el Worker en Miniflare y aplican las migraciones reales (`migrations/*.sql`):
+
+- `test/index.spec.ts`: API de ingredientes y recetas.
+- `test/migrations.spec.ts`: esquema de `0004`, backfill, normalización de unidades y guardas.
+- `test/shared/*.spec.ts`: módulos compartidos de dinero, unidades, FIFO, costos y fechas.
+
+## Despliegue
+
+```bash
+npm run deploy
+```
+
+Antes de compartir la URL, tené en cuenta que **el MVP no tiene autenticación**: cualquier persona con el enlace puede leer y modificar los datos. Para uso personal, protegé el acceso con Cloudflare Access o mantené la URL privada.
+
+## Estructura
+
+```text
+.
+├── migrations/            Migraciones SQL de D1 (append-only)
+├── src/
+│   ├── index.ts           API del Worker
+│   ├── App.tsx            Interfaz React
+│   ├── index.css          Estilos
+│   ├── main.tsx           Punto de entrada
+│   └── shared/            Dinero, unidades, FIFO, costos y fechas (compartido y testeado)
+├── test/                  Tests de la API, migraciones y módulos compartidos
+├── wrangler.jsonc         Configuración del Worker y D1
+├── vite.config.ts         Vite + plugin de Cloudflare
+├── vitest.config.mts      Configuración de tests
+└── AGENTS.md              Contexto, decisiones y reglas del proyecto
+```
+
+## Alcance del MVP 1.0
+
+| Módulo | Estado |
+|---|---|
+| Ingredientes e inventario | Base funcional (stock físico, disponible, vencido y valorizado) |
+| Compras y costos | Base funcional |
+| Recetas (alta, listado y costo por porción) | Parcial: falta detalle y edición |
+| Producción con descuento de stock | Pendiente |
+| Ventas individuales y packs personalizados | Pendiente |
+| Descartes y pérdidas | Pendiente |
+| Dashboard con ingresos, costos y ganancias | Parcial: indicadores de stock y recetas |
+
+El esquema del MVP ya está completo en local (migraciones `0001`–`0004`): producción, ventas, componentes y descartes se crean aunque sus pantallas todavía no existan.
+
+El detalle de etapas, reglas de negocio y definición de terminado está en [`AGENTS.md`](./AGENTS.md).
+
+## Notas de desarrollo
+
+- Moneda ARS y textos en español (es-AR).
+- No agregar dependencias sin justificarlo y aprobarlo.
+- No commitear ni desplegar sin pedido explícito.
+- Cualquier cambio de esquema debe ser una migración nueva.
+- No exponer secretos en código, logs ni respuestas de API.
+
+## Autor
+
+Hernán Juárez.

@@ -1,32 +1,49 @@
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import {
   LayoutDashboard,
   ChefHat,
   Package,
   ClipboardList,
-  Truck,
-  BarChart3,
-  Settings,
+  ShoppingCart,
+  Trash2,
   Leaf,
-  Bell,
   Search,
-  ChevronDown,
 } from "lucide-react";
 
+import {
+  computeRecipeCost,
+  inventoryValue,
+  weightedAverageUnitCost,
+  type AverageCostLot,
+  type RecipeCostItem,
+} from "./shared/costs";
+import { sumRemaining, type FifoStockEntry } from "./shared/fifo";
+import { todayInArgentina } from "./shared/dates";
+import { formatMoney, sumMoney } from "./shared/money";
+import {
+  getRecipeEntryUnit,
+  getRecipeEntryUnitLabel,
+  isIngredientUnit,
+  toInventoryQuantity,
+  type IngredientUnit,
+} from "./shared/units";
+
 const menuItems = [
-  { label: "Dashboard", icon: LayoutDashboard },
-  { label: "Ingredientes", icon: Package },
-  { label: "Recetas", icon: ChefHat },
-  { label: "Producción", icon: ClipboardList },
-  { label: "Proveedores", icon: Truck },
-  { label: "Estadísticas", icon: BarChart3 },
+  { label: "Dashboard", icon: LayoutDashboard, available: true },
+  { label: "Ingredientes", icon: Package, available: true },
+  { label: "Recetas", icon: ChefHat, available: true },
+  { label: "Producción", icon: ClipboardList, available: false },
+  { label: "Ventas", icon: ShoppingCart, available: false },
+  { label: "Descartes", icon: Trash2, available: false },
 ];
 
 type PurchaseLot = {
   id: number;
   quantity: number;
+  /** Cuánto queda del lote. La API lo devuelve desde la migración 0004. */
+  remainingQuantity?: number;
   unitCost: number;
   supplier: string;
   purchaseDate: string;
@@ -54,13 +71,36 @@ type Recipe = {
   portions: number;
   ingredients: RecipeIngredient[];
 };
-const today = () => {
-  const date = new Date();
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-};
+/**
+ * Unidad de inventario del ingrediente, o null si el dato guardado no es una
+ * unidad conocida. Evita propagar unidades inválidas a la conversión.
+ */
+const resolveIngredientUnit = (
+  ingredient: Ingredient
+): IngredientUnit | null =>
+  isIngredientUnit(ingredient.unit) ? ingredient.unit : null;
+
+/**
+ * Lo que queda del lote. Antes de la migración 0004 la API no devolvía este
+ * dato, así que se usa la cantidad comprada como respaldo.
+ */
+const getRemaining = (lot: PurchaseLot) =>
+  lot.remainingQuantity ?? lot.quantity;
+
+const toStockEntries = (ingredient: Ingredient): FifoStockEntry[] =>
+  ingredient.lots.map((lot) => ({
+    refId: lot.id,
+    remaining: getRemaining(lot),
+    unitCost: lot.unitCost,
+    sortDate: lot.purchaseDate,
+    expirationDate: lot.expirationDate || null,
+  }));
+
+const toCostLots = (ingredient: Ingredient): AverageCostLot[] =>
+  ingredient.lots.map((lot) => ({
+    remaining: getRemaining(lot),
+    unitCost: lot.unitCost,
+  }));
 
 const emptyForm = {
   name: "",
@@ -69,7 +109,7 @@ const emptyForm = {
   unit: "kg",
   totalCost: "",
   supplier: "",
-  purchaseDate: today(),
+  purchaseDate: todayInArgentina(),
   expirationDate: "",
   minStock: "",
   gramsPerUnit: "",
@@ -77,48 +117,61 @@ const emptyForm = {
 function App() {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [showRecipeForm, setShowRecipeForm] = useState(false);
 
-const [recipeData, setRecipeData] = useState({
-  name: "",
-  description: "",
-  portions: 1,
-  ingredients: [] as RecipeIngredient[],
-});
-const [selectedRecipeIngredientId, setSelectedRecipeIngredientId] = useState("");
-  const [selectedIngredient, setSelectedIngredient] = useState<Ingredient | null>(null);
-    useEffect(() => {
-  const loadData = async () => {
+  const [recipeData, setRecipeData] = useState({
+    name: "",
+    description: "",
+    portions: 1,
+    ingredients: [] as RecipeIngredient[],
+  });
+  const [selectedRecipeIngredientId, setSelectedRecipeIngredientId] =
+    useState("");
+  const [selectedIngredient, setSelectedIngredient] =
+    useState<Ingredient | null>(null);
+
+  const loadData = useCallback(async () => {
+    setLoading(true);
+    setLoadError(null);
+
     try {
-      // Cargar ingredientes
-      const ingredientsResponse = await fetch("/api/ingredients");
+      const [ingredientsResponse, recipesResponse] = await Promise.all([
+        fetch("/api/ingredients"),
+        fetch("/api/recipes"),
+      ]);
 
       if (!ingredientsResponse.ok) {
-        throw new Error("No se pudieron cargar los ingredientes");
+        throw new Error("No se pudieron cargar los ingredientes.");
       }
-
-      const ingredientsData: Ingredient[] =
-        await ingredientsResponse.json();
-
-      setIngredients(ingredientsData);
-
-      // Cargar recetas
-      const recipesResponse = await fetch("/api/recipes");
 
       if (!recipesResponse.ok) {
-        throw new Error("No se pudieron cargar las recetas");
+        throw new Error("No se pudieron cargar las recetas.");
       }
 
-      const recipesData: Recipe[] = await recipesResponse.json();
+      const [ingredientsData, recipesData] = await Promise.all([
+        ingredientsResponse.json() as Promise<Ingredient[]>,
+        recipesResponse.json() as Promise<Recipe[]>,
+      ]);
 
+      setIngredients(ingredientsData);
       setRecipes(recipesData);
     } catch (error) {
       console.error("Error al cargar los datos:", error);
+      setLoadError(
+        error instanceof Error
+          ? error.message
+          : "Ocurrió un error inesperado al cargar los datos."
+      );
+    } finally {
+      setLoading(false);
     }
-  };
+  }, []);
 
-  loadData();
-}, []);
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
 
   const [ingredientSearch, setIngredientSearch] = useState("");
   const [showIngredientForm, setShowIngredientForm] = useState(false);
@@ -128,28 +181,21 @@ const [selectedRecipeIngredientId, setSelectedRecipeIngredientId] = useState("")
   quantity: "",
   totalCost: "",
   supplier: "",
-  purchaseDate: today(),
+  purchaseDate: todayInArgentina(),
   expirationDate: "",
 });
   const [activeSection, setActiveSection] = useState("Dashboard");
 
   const [formData, setFormData] = useState(emptyForm);
 
+  // Stock físico: todo lo que queda en los lotes, incluidos los vencidos.
+  // La lógica de sumas y promedios vive en src/shared/.
   const getStock = (ingredient: Ingredient) =>
-    ingredient.lots.reduce((total, lot) => total + lot.quantity, 0);
+    sumRemaining(toStockEntries(ingredient));
 
-  const getAverageCost = (ingredient: Ingredient) => {
-    const stock = getStock(ingredient);
-
-    if (stock === 0) return 0;
-
-    const totalValue = ingredient.lots.reduce(
-      (total, lot) => total + lot.quantity * lot.unitCost,
-      0
-    );
-
-    return totalValue / stock;
-  };
+  // Costo promedio ponderado de lo que queda en stock (src/shared/costs.ts).
+  const getAverageCost = (ingredient: Ingredient) =>
+    weightedAverageUnitCost(toCostLots(ingredient));
   const getExpirationStatus = (expirationDate: string) => {
   if (!expirationDate) return "Sin vencimiento";
 
@@ -178,7 +224,7 @@ const getExpirationStock = (
 ) => {
   return ingredient.lots.reduce((total, lot) => {
     return getExpirationStatus(lot.expirationDate) === status
-      ? total + lot.quantity
+      ? total + getRemaining(lot)
       : total;
   }, 0);
 };
@@ -198,14 +244,8 @@ const getExpirationStock = (
   return availableStock <= ingredient.minStock;
 }).length;
 
-  const inventoryValue = ingredients.reduce(
-    (total, ingredient) =>
-      total +
-      ingredient.lots.reduce(
-        (lotTotal, lot) => lotTotal + lot.quantity * lot.unitCost,
-        0
-      ),
-    0
+  const totalInventoryValue = sumMoney(
+    ingredients.map((ingredient) => inventoryValue(toCostLots(ingredient)))
   );
 
     const handleSaveIngredient = async (e: FormEvent<HTMLFormElement>) => {
@@ -264,7 +304,7 @@ const getExpirationStock = (
 
       setFormData({
         ...emptyForm,
-        purchaseDate: today(),
+        purchaseDate: todayInArgentina(),
       });
 
       setShowIngredientForm(false);
@@ -345,7 +385,7 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
       quantity: "",
       totalCost: "",
       supplier: "",
-      purchaseDate: today(),
+      purchaseDate: todayInArgentina(),
       expirationDate: "",
     });
 
@@ -360,14 +400,70 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
 const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
   e.preventDefault();
 
-  if (
-    !recipeData.name.trim() ||
-    recipeData.portions <= 0 ||
-    recipeData.ingredients.length === 0 ||
-    recipeData.ingredients.some((item) => item.quantity <= 0)
-  ) {
-    alert("Completá el nombre, las porciones y las cantidades de los ingredientes.");
+  if (!recipeData.name.trim()) {
+    alert("Escribí un nombre para la receta.");
     return;
+  }
+
+  if (!Number.isInteger(recipeData.portions) || recipeData.portions <= 0) {
+    alert(
+      "La cantidad de viandas que rinde tiene que ser un número entero mayor que cero."
+    );
+    return;
+  }
+
+  if (recipeData.ingredients.length === 0) {
+    alert("Agregá al menos un ingrediente a la receta.");
+    return;
+  }
+
+  // Las cantidades se cargan en gramos, mililitros o unidades y se guardan en
+  // la unidad del ingrediente. La conversión vive en src/shared/units.ts:
+  // acá no se duplica ninguna cuenta.
+  const ingredientsToSave: { ingredientId: number; quantity: number }[] = [];
+
+  for (const item of recipeData.ingredients) {
+    const ingredient = ingredients.find(
+      (current) => current.id === item.ingredientId
+    );
+
+    if (!ingredient) {
+      alert(
+        "Uno de los ingredientes ya no está disponible. Volvé a cargar la receta."
+      );
+      return;
+    }
+
+    if (!(item.quantity > 0)) {
+      alert(`Escribí una cantidad mayor que cero para ${ingredient.name}.`);
+      return;
+    }
+
+    const ingredientUnit = resolveIngredientUnit(ingredient);
+
+    if (!ingredientUnit) {
+      alert(
+        `La unidad de ${ingredient.name} no es válida. Revisá el ingrediente.`
+      );
+      return;
+    }
+
+    const converted = toInventoryQuantity(
+      item.quantity,
+      getRecipeEntryUnit(ingredientUnit),
+      ingredientUnit,
+      ingredient.gramsPerUnit
+    );
+
+    if (!converted.ok) {
+      alert(`${ingredient.name}: ${converted.error.message}`);
+      return;
+    }
+
+    ingredientsToSave.push({
+      ingredientId: item.ingredientId,
+      quantity: converted.quantity,
+    });
   }
 
   try {
@@ -376,7 +472,12 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
       headers: {
         "Content-Type": "application/json",
       },
-      body: JSON.stringify(recipeData),
+      body: JSON.stringify({
+        name: recipeData.name.trim(),
+        description: recipeData.description,
+        portions: recipeData.portions,
+        ingredients: ingredientsToSave,
+      }),
     });
 
     if (!response.ok) {
@@ -408,6 +509,83 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
   }
 };
 
+  /**
+   * Vista previa del costo de la receta que se está cargando.
+   * Usa las mismas funciones que el servidor, así la pantalla y los datos
+   * guardados no pueden decir cosas distintas. Si una cantidad no se puede
+   * convertir, se muestra el motivo en vez de un costo en cero.
+   */
+  const recipeCostPreview:
+    | { ok: true; totalCost: number; costPerPortion: number }
+    | { ok: false; message: string }
+    | null = (() => {
+    if (recipeData.ingredients.length === 0) {
+      return null;
+    }
+
+    const items: RecipeCostItem[] = [];
+
+    for (const item of recipeData.ingredients) {
+      const ingredient = ingredients.find(
+        (current) => current.id === item.ingredientId
+      );
+
+      if (!ingredient || !(item.quantity > 0)) {
+        return null;
+      }
+
+      const ingredientUnit = resolveIngredientUnit(ingredient);
+
+      if (!ingredientUnit) {
+        return {
+          ok: false,
+          message: `La unidad de ${ingredient.name} no es válida. Revisá el ingrediente.`,
+        };
+      }
+
+      const converted = toInventoryQuantity(
+        item.quantity,
+        getRecipeEntryUnit(ingredientUnit),
+        ingredientUnit,
+        ingredient.gramsPerUnit
+      );
+
+      if (!converted.ok) {
+        return {
+          ok: false,
+          message: `${ingredient.name}: ${converted.error.message}`,
+        };
+      }
+
+      items.push({
+        ingredientId: ingredient.id,
+        name: ingredient.name,
+        quantity: converted.quantity,
+        averageUnitCost: getAverageCost(ingredient),
+      });
+    }
+
+    if (items.length === 0) {
+      return null;
+    }
+
+    if (!Number.isInteger(recipeData.portions) || recipeData.portions <= 0) {
+      return {
+        ok: false,
+        message:
+          "La cantidad de viandas tiene que ser un número entero mayor que cero.",
+      };
+    }
+
+    const cost = computeRecipeCost(items, recipeData.portions);
+
+    return {
+      ok: true,
+      totalCost: cost.totalCost,
+      costPerPortion: cost.costPerPortion,
+    };
+  })();
+
 
   
 
@@ -435,16 +613,23 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                 <a
                   href="#"
                   key={item.label}
+                  aria-disabled={!item.available}
                   className={`nav-item ${
                     activeSection === item.label ? "active" : ""
-                  }`}
+                  } ${!item.available ? "nav-item-disabled" : ""}`}
                   onClick={(e) => {
                     e.preventDefault();
-                    setActiveSection(item.label);
+
+                    if (item.available) {
+                      setActiveSection(item.label);
+                    }
                   }}
                 >
                   <Icon size={19} />
                   <span>{item.label}</span>
+                  {!item.available && (
+                    <small className="nav-badge">Pronto</small>
+                  )}
                 </a>
               );
             })}
@@ -452,22 +637,12 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
         </div>
 
         <div className="sidebar-bottom">
-          <a
-            href="#"
-            className="nav-item"
-            onClick={(e) => e.preventDefault()}
-          >
-            <Settings size={19} />
-            <span>Configuración</span>
-          </a>
-
           <div className="user-profile">
             <div className="user-avatar">VP</div>
             <div className="user-info">
               <strong>Administrador</strong>
               <span>Gestión del negocio</span>
             </div>
-            <ChevronDown size={17} />
           </div>
         </div>
       </aside>
@@ -481,20 +656,35 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
           </div>
 
           <div className="topbar-actions">
-            <button className="icon-button" aria-label="Buscar">
-              <Search size={19} />
-            </button>
-
-            <button className="icon-button" aria-label="Notificaciones">
-              <Bell size={19} />
-              <span className="notification-dot"></span>
-            </button>
-
             <div className="topbar-date">Panel de gestión</div>
           </div>
         </header>
 
         <section className="dashboard">
+          {loading && !loadError && (
+            <div className="status-banner" role="status">
+              Cargando datos del negocio…
+            </div>
+          )}
+
+          {loadError && (
+            <div className="status-banner error" role="alert">
+              <div>
+                <strong>No pudimos cargar los datos.</strong>
+                <p>{loadError}</p>
+              </div>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => void loadData()}
+              >
+                Reintentar
+              </button>
+            </div>
+          )}
+
+          {!loading && !loadError && (
+            <>
           {activeSection === "Dashboard" && (
             <>
               <div className="welcome-section">
@@ -503,11 +693,6 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                   <h1>{activeSection}</h1>
                   <p>Bienvenido a tu centro de gestión gastronómica.</p>
                 </div>
-
-                <button className="date-button">
-                  Últimos 30 días
-                  <ChevronDown size={16} />
-                </button>
               </div>
 
               <div className="welcome-card">
@@ -515,8 +700,8 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                   <span>VIANDAS PRO</span>
                   <h2>Todo tu negocio, en un solo lugar.</h2>
                   <p>
-                    Gestioná ingredientes, recetas, producción y costos
-                    desde una única plataforma.
+                    Gestioná ingredientes, recetas y compras desde una única
+                    plataforma.
                   </p>
                 </div>
 
@@ -528,31 +713,6 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
               <div className="section-heading">
                 <h2>Resumen del negocio</h2>
                 <span>Indicadores principales</span>
-              </div>
-
-              <div className="section-heading">
-                <h2>Próximos vencimientos</h2>
-                <span>Control de stock</span>
-              </div>
-
-              <div className="expiry-section">
-                <div className="expiry-header">
-                  <div>
-                    <h2>Próximos vencimientos</h2>
-                    <p>
-                      Controlá los ingredientes que necesitan atención.
-                    </p>
-                  </div>
-                </div>
-
-                <div className="expiry-empty">
-                  <div className="expiry-empty-icon">📅</div>
-                  <h3>Todo listo para controlar los vencimientos</h3>
-                  <p>
-                    Cuando registres ingredientes y sus fechas de
-                    vencimiento, vas a encontrar las alertas en esta sección.
-                  </p>
-                </div>
               </div>
 
               <div className="stats-grid">
@@ -579,17 +739,19 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                     <ChefHat size={21} />
                   </div>
                   <span>Recetas cargadas</span>
-                  <strong>—</strong>
+                  <strong>{recipes.length}</strong>
                   <small>Recetas registradas</small>
                 </div>
 
                 <div className="stat-card">
                   <div className="stat-icon blue">
-                    <ClipboardList size={21} />
+                    <Package size={21} />
                   </div>
-                  <span>Producción del mes</span>
-                  <strong>—</strong>
-                  <small>Viandas producidas</small>
+                  <span>Valor del inventario</span>
+                  <strong>
+                    ${formatMoney(totalInventoryValue)}
+                  </strong>
+                  <small>Stock valorizado</small>
                 </div>
               </div>
             </>
@@ -662,9 +824,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
 </div>
 
                 <div className="stat-card">
-                  <h3>${inventoryValue.toLocaleString("es-AR", {
-                    maximumFractionDigits: 2,
-                  })}</h3>
+                  <h3>${formatMoney(totalInventoryValue)}</h3>
                   <small>Valor del inventario</small>
                 </div>
               </div>
@@ -731,11 +891,8 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                               )}
                             </td>
                             <td>
-  ${(getStock(ingredient) * getAverageCost(ingredient)).toLocaleString(
-    "es-AR",
-    { maximumFractionDigits: 2 }
-  )}
-</td>
+                              ${formatMoney(inventoryValue(toCostLots(ingredient)))}
+                            </td>
                             <td>
                               {getLatestSupplier(ingredient) || "Sin proveedor"}
                             </td>
@@ -777,7 +934,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                 <div>
                   <h2>Mis recetas</h2>
                   <span>
-                    Creá recetas, administrá sus ingredientes y calculá sus costos.
+                    Creá recetas y administrá sus ingredientes.
                   </span>
                 </div>
 
@@ -789,14 +946,42 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
 </button>
               </div>
 
-              <div className="expiry-empty">
-                <div className="expiry-empty-icon">🍲</div>
-                <h3>Todavía no hay recetas registradas</h3>
-                <p>
-                  Cuando crees tu primera receta, vas a poder consultar
-                  sus ingredientes y calcular cuánto cuesta producirla.
-                </p>
-              </div>
+              {recipes.length === 0 ? (
+                <div className="expiry-empty">
+                  <div className="expiry-empty-icon">🍲</div>
+                  <h3>Todavía no hay recetas registradas</h3>
+                  <p>
+                    Cuando crees tu primera receta, vas a poder consultar
+                    sus ingredientes y calcular cuánto cuesta producirla.
+                  </p>
+                </div>
+              ) : (
+                <div className="inventory-table-container">
+                  <table className="inventory-table">
+                    <thead>
+                      <tr>
+                        <th>Receta</th>
+                        <th>Rinde</th>
+                        <th>Ingredientes</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {recipes.map((recipe) => (
+                        <tr key={recipe.id}>
+                          <td>{recipe.name}</td>
+                          <td>
+                            {recipe.portions === 1
+                              ? "1 vianda"
+                              : `${recipe.portions} viandas`}
+                          </td>
+                          <td>{recipe.ingredients.length}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </>
           )}
           {showRecipeForm && (
@@ -915,10 +1100,10 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
 
     if (!ingredient) return null;
 
-    const recipeUnit =
-      ingredient.unit === "l" || ingredient.unit === "ml"
-        ? "mililitros"
-        : "gramos";
+    const ingredientUnit = resolveIngredientUnit(ingredient);
+    const recipeUnit = ingredientUnit
+      ? getRecipeEntryUnitLabel(getRecipeEntryUnit(ingredientUnit))
+      : "cantidad";
 
     return (
       <div key={item.ingredientId} className="form-group">
@@ -929,7 +1114,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
         <input
           type="number"
           min="0"
-          step="0.01"
+          step="0.001"
           placeholder={`Cantidad en ${recipeUnit}`}
           value={item.quantity || ""}
           onChange={(e) => {
@@ -966,77 +1151,30 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
 </div>
 
 
-<div className="recipe-cost-summary">
-  <h3>Costos de la receta</h3>
+        <div className="recipe-cost-summary">
+          <h3>Costos de la receta</h3>
 
-  <p>
-  Costo total de preparación:
-  <strong>
-    $
-    {recipeData.ingredients
-      .reduce((total, item) => {
-        const ingredient = ingredients.find(
-          (current) => current.id === item.ingredientId
-        );
+          {recipeCostPreview === null ? (
+            <p>
+              Cargá las cantidades para ver el costo estimado con el precio
+              promedio de tu stock.
+            </p>
+          ) : recipeCostPreview.ok ? (
+            <>
+              <p>
+                Costo total de preparación:
+                <strong>${formatMoney(recipeCostPreview.totalCost)}</strong>
+              </p>
 
-        if (!ingredient) return total;
-
-        let inventoryQuantity = item.quantity;
-
-        // Inventario en kilogramos, receta en gramos
-        if (ingredient.unit === "kg") {
-          inventoryQuantity = item.quantity / 1000;
-        }
-
-        // Inventario en gramos, receta en gramos
-        else if (ingredient.unit === "g") {
-          inventoryQuantity = item.quantity;
-        }
-
-        // Inventario en litros, receta en mililitros
-        else if (ingredient.unit === "l") {
-          inventoryQuantity = item.quantity / 1000;
-        }
-
-        // Inventario en mililitros, receta en mililitros
-        else if (ingredient.unit === "ml") {
-          inventoryQuantity = item.quantity;
-        }
-
-        // Inventario por unidades, receta en gramos
-        else if (ingredient.unit === "unidades") {
-          if (!ingredient.gramsPerUnit) return total;
-
-          inventoryQuantity =
-            item.quantity / ingredient.gramsPerUnit;
-        }
-
-        return total + inventoryQuantity * getAverageCost(ingredient);
-      }, 0)
-      .toLocaleString("es-AR", { maximumFractionDigits: 2 })}
-  </strong>
-</p>
-
-  <p>
-    Costo por vianda:
-    <strong>
-      $
-      {(
-        recipeData.ingredients.reduce((total, item) => {
-          const ingredient = ingredients.find(
-            (current) => current.id === item.ingredientId
-          );
-
-          return total + (
-            ingredient
-              ? item.quantity * getAverageCost(ingredient)
-              : 0
-          );
-        }, 0) / Math.max(recipeData.portions, 1)
-      ).toLocaleString("es-AR", { maximumFractionDigits: 2 })}
-    </strong>
-  </p>
-</div>
+              <p>
+                Costo por vianda:
+                <strong>${formatMoney(recipeCostPreview.costPerPortion)}</strong>
+              </p>
+            </>
+          ) : (
+            <p className="form-error">{recipeCostPreview.message}</p>
+          )}
+        </div>
         <div className="form-actions">
           <button
             type="button"
@@ -1256,7 +1394,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                       onClick={() => {
                         setFormData({
                           ...emptyForm,
-                          purchaseDate: today(),
+                          purchaseDate: todayInArgentina(),
                         });
                         setShowIngredientForm(false);
                       }}
@@ -1540,6 +1678,8 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
     </div>
   </div>
 )}
+            </>
+          )}
         </section>
       </main>
     </div>
