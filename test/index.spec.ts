@@ -617,3 +617,1351 @@ describe("API de recetas", () => {
     });
   });
 });
+
+type NutritionApi = {
+  kcalPer100g: number;
+  proteinGPer100g: number;
+  carbsGPer100g: number;
+  fatGPer100g: number;
+};
+
+type IngredientApi = {
+  id: number;
+  name: string;
+  category: string;
+  unit: string;
+  minStock: number;
+  gramsPerUnit: number | null;
+  nutrition: NutritionApi | null;
+  gramsPerMl: number | null;
+  nameKey: string | null;
+  active: boolean;
+  lots: Array<{
+    id: number;
+    quantity: number;
+    remainingQuantity: number;
+    unitCost: number;
+    supplier: string;
+    purchaseDate: string;
+    expirationDate: string;
+  }>;
+};
+
+/** Valores del fixture ya usado en el resto del archivo. No se inventan datos. */
+const FIXTURE_NUTRITION: NutritionApi = {
+  kcalPer100g: 165,
+  proteinGPer100g: 31,
+  carbsGPer100g: 0,
+  fatGPer100g: 3.6,
+};
+
+const DUPLICATE_ERROR = "Ya existe un ingrediente con ese nombre.";
+
+/** Payload base local: no se toca `createIngredient`, que exige 201. */
+function ingredientBody(
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    name: "Pechuga de pollo",
+    category: "Carnes",
+    quantity: 10,
+    unit: "kg",
+    totalCost: 80000,
+    supplier: "Granja Sur",
+    purchaseDate: "2026-12-01",
+    expirationDate: "2026-12-10",
+    minStock: 2,
+    gramsPerUnit: null,
+    nutrition: { ...FIXTURE_NUTRITION },
+    gramsPerMl: null,
+    ...overrides,
+  };
+}
+
+async function listIngredientsE2(): Promise<IngredientApi[]> {
+  const response = await api("/api/ingredients");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as IngredientApi[];
+}
+
+function findIngredient(ingredients: IngredientApi[], id: number): IngredientApi {
+  const found = ingredients.find((ingredient) => ingredient.id === id);
+
+  if (!found) {
+    throw new Error(`No se encontró el ingrediente ${id} en el listado.`);
+  }
+
+  return found;
+}
+
+async function countRows(
+  table: "ingredients" | "ingredient_lots" | "ingredient_nutrition"
+): Promise<number> {
+  const row = await env.viandas_pro_db
+    .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
+    .first<{ count: number }>();
+
+  return row?.count ?? -1;
+}
+
+/** Ingrediente al que apunta un lote concreto, leído directo de la base. */
+async function lotIngredientId(lotId: number): Promise<number> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT ingredient_id FROM ingredient_lots WHERE id = ?")
+    .bind(lotId)
+    .first<{ ingredient_id: number }>();
+
+  return row?.ingredient_id ?? -1;
+}
+
+describe("API de ingredientes: nutrición y clave de nombre (etapa E2)", () => {
+  it("devuelve la nutrición, la clave de nombre y la densidad del ingrediente creado por API", async () => {
+    const chickenId = await createIngredient();
+    const milkId = await createIngredient({
+      name: "Leche entera",
+      category: "Lácteos",
+      quantity: 5,
+      unit: "l",
+      totalCost: 7500,
+      gramsPerMl: 1.03,
+    });
+
+    const ingredients = await listIngredientsE2();
+    const chicken = findIngredient(ingredients, chickenId);
+    const milk = findIngredient(ingredients, milkId);
+
+    expect(chicken.nutrition).toEqual(FIXTURE_NUTRITION);
+    expect(chicken.nameKey).toBe("pechuga de pollo");
+    expect(chicken.active).toBe(true);
+    expect(chicken.gramsPerMl).toBeNull();
+
+    expect(milk.nutrition).toEqual(FIXTURE_NUTRITION);
+    expect(milk.nameKey).toBe("leche entera");
+    expect(milk.active).toBe(true);
+    expect(milk.gramsPerMl).toBe(1.03);
+  });
+
+  it("devuelve nutrition null (nunca ceros) para un ingrediente insertado directo en la base", async () => {
+    const inserted = await env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredients (name, category, unit, min_stock)
+         VALUES (?, ?, ?, ?)`
+      )
+      .bind("Lentejas", "Almacén", "kg", 1)
+      .run();
+    const directId = Number(inserted.meta.last_row_id);
+
+    await env.viandas_pro_db
+      .prepare(
+        `INSERT INTO ingredient_lots
+         (ingredient_id, quantity, remaining_quantity, unit_cost, purchase_date)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .bind(directId, 4, 4, 1200, "2026-12-01")
+      .run();
+
+    const ingredients = await listIngredientsE2();
+
+    expect(ingredients).toHaveLength(1);
+    const ingredient = findIngredient(ingredients, directId);
+    // La ausencia de fila significa "pendiente", no "0 kcal / 0 macros".
+    expect(ingredient.nutrition).toBeNull();
+    expect(ingredient.nameKey).toBeNull();
+    expect(ingredient.active).toBe(true);
+    expect(ingredient.gramsPerMl).toBeNull();
+    expect(ingredient.lots).toHaveLength(1);
+  });
+
+  it("mantiene los campos previos del listado y ordena por nombre", async () => {
+    await createIngredient({ name: "Zanahoria", category: "Verduras" });
+    await createIngredient({
+      name: "Aceite de oliva",
+      category: "Almacén",
+      quantity: 2,
+      unit: "l",
+      totalCost: 9000,
+    });
+
+    const ingredients = await listIngredientsE2();
+
+    expect(ingredients.map((ingredient) => ingredient.name)).toEqual([
+      "Aceite de oliva",
+      "Zanahoria",
+    ]);
+
+    for (const ingredient of ingredients) {
+      expect(Array.isArray(ingredient.lots)).toBe(true);
+      expect(ingredient).toHaveProperty("minStock");
+      expect(ingredient).toHaveProperty("gramsPerUnit");
+      expect(ingredient).toHaveProperty("nutrition");
+      expect(ingredient).toHaveProperty("gramsPerMl");
+      expect(ingredient).toHaveProperty("nameKey");
+      expect(ingredient).toHaveProperty("active");
+    }
+
+    expect(ingredients[0].unit).toBe("l");
+    expect(ingredients[0].minStock).toBe(2);
+    expect(ingredients[0].gramsPerUnit).toBeNull();
+    expect(ingredients[0].lots).toHaveLength(1);
+  });
+
+  it("rechaza el alta sin nutrition y no escribe el ingrediente ni el lote", async () => {
+    const response = await postJson(
+      "/api/ingredients",
+      ingredientBody({ nutrition: undefined })
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/datos nutricionales/i);
+
+    expect(await listIngredientsE2()).toEqual([]);
+    expect(await countRows("ingredients")).toBe(0);
+    expect(await countRows("ingredient_lots")).toBe(0);
+    expect(await countRows("ingredient_nutrition")).toBe(0);
+  });
+
+  it("rechaza nutrition con calorías negativas y no escribe nada", async () => {
+    const response = await postJson(
+      "/api/ingredients",
+      ingredientBody({
+        nutrition: { ...FIXTURE_NUTRITION, kcalPer100g: -1 },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/datos nutricionales/i);
+
+    expect(await countRows("ingredients")).toBe(0);
+    expect(await countRows("ingredient_lots")).toBe(0);
+    expect(await countRows("ingredient_nutrition")).toBe(0);
+  });
+
+  it("rechaza nutrition incompleta (falta fatGPer100g)", async () => {
+    const response = await postJson(
+      "/api/ingredients",
+      ingredientBody({
+        nutrition: {
+          kcalPer100g: 165,
+          proteinGPer100g: 31,
+          carbsGPer100g: 0,
+        },
+      })
+    );
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/datos nutricionales/i);
+
+    expect(await listIngredientsE2()).toEqual([]);
+  });
+
+  it("rechaza nutrition con un string o un valor no finito", async () => {
+    const cases: Array<Record<string, unknown>> = [
+      { ...FIXTURE_NUTRITION, kcalPer100g: "Infinity" },
+      // JSON.stringify convierte NaN en null: se manda como no numérico.
+      { ...FIXTURE_NUTRITION, proteinGPer100g: Number.NaN },
+    ];
+
+    for (const nutrition of cases) {
+      const response = await postJson(
+        "/api/ingredients",
+        ingredientBody({ nutrition })
+      );
+
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/datos nutricionales/i);
+    }
+
+    expect(await listIngredientsE2()).toEqual([]);
+    expect(await countRows("ingredients")).toBe(0);
+  });
+
+  it("acepta los cuatro valores nutricionales en cero y los devuelve como ceros", async () => {
+    const zeroNutrition: NutritionApi = {
+      kcalPer100g: 0,
+      proteinGPer100g: 0,
+      carbsGPer100g: 0,
+      fatGPer100g: 0,
+    };
+
+    const ingredientId = await createIngredient({ nutrition: zeroNutrition });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    // 0 es un dato válido y no debe confundirse con "sin cargar".
+    expect(ingredient.nutrition).not.toBeNull();
+    expect(ingredient.nutrition).toEqual(zeroNutrition);
+  });
+
+  it("rechaza un nombre vacío o formado solo por espacios", async () => {
+    for (const name of ["", "   "]) {
+      const response = await postJson(
+        "/api/ingredients",
+        ingredientBody({ name })
+      );
+
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as { error: string };
+      expect(body.error).toMatch(/Revisá los datos del ingrediente/i);
+    }
+
+    expect(await listIngredientsE2()).toEqual([]);
+    expect(await countRows("ingredients")).toBe(0);
+  });
+
+  it("rechaza una densidad de cero y guarda la densidad válida", async () => {
+    const rejected = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "Aceite", gramsPerMl: 0 })
+    );
+
+    expect(rejected.status).toBe(400);
+    expect(await rejected.json()).toEqual({
+      error: "La densidad debe ser mayor que cero (gramos por mililitro).",
+    });
+    expect(await listIngredientsE2()).toEqual([]);
+
+    const accepted = await postJson(
+      "/api/ingredients",
+      ingredientBody({
+        name: "Aceite",
+        unit: "l",
+        quantity: 2,
+        totalCost: 5000,
+        gramsPerMl: 0.92,
+      })
+    );
+
+    expect(accepted.status).toBe(201);
+    const created = (await accepted.json()) as { id: number };
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      created.id
+    );
+
+    expect(ingredient.gramsPerMl).toBe(0.92);
+  });
+
+  it("escribe el lote y la nutrición con el id del ingrediente creado", async () => {
+    const ingredientId = await createIngredient();
+
+    const lotRows = await env.viandas_pro_db
+      .prepare("SELECT ingredient_id FROM ingredient_lots")
+      .all<{ ingredient_id: number }>();
+    const nutritionRows = await env.viandas_pro_db
+      .prepare("SELECT ingredient_id FROM ingredient_nutrition")
+      .all<{ ingredient_id: number }>();
+
+    expect(lotRows.results).toHaveLength(1);
+    expect(lotRows.results[0].ingredient_id).toBe(ingredientId);
+    expect(nutritionRows.results).toHaveLength(1);
+    expect(nutritionRows.results[0].ingredient_id).toBe(ingredientId);
+  });
+
+  it("no deja filas a medias cuando el alta falla", async () => {
+    const withoutNutrition = await postJson(
+      "/api/ingredients",
+      ingredientBody({ nutrition: undefined })
+    );
+    const negativeKcal = await postJson(
+      "/api/ingredients",
+      ingredientBody({
+        nutrition: { ...FIXTURE_NUTRITION, kcalPer100g: -1 },
+      })
+    );
+
+    expect(withoutNutrition.status).toBe(400);
+    expect(negativeKcal.status).toBe(400);
+
+    expect(await countRows("ingredients")).toBe(0);
+    expect(await countRows("ingredient_lots")).toBe(0);
+    expect(await countRows("ingredient_nutrition")).toBe(0);
+  });
+
+  it("rechaza un duplicado que solo difiere en espacios y mayúsculas", async () => {
+    const first = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "Pollo" })
+    );
+    expect(first.status).toBe(201);
+
+    const second = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "  pollo  " })
+    );
+
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({ error: DUPLICATE_ERROR });
+
+    expect(await countRows("ingredients")).toBe(1);
+    expect(await countRows("ingredient_lots")).toBe(1);
+    expect(await countRows("ingredient_nutrition")).toBe(1);
+  });
+
+  it("rechaza un duplicado escrito en mayúsculas", async () => {
+    const first = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "pollo" })
+    );
+    expect(first.status).toBe(201);
+
+    const second = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "POLLO" })
+    );
+
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({ error: DUPLICATE_ERROR });
+    expect(await countRows("ingredients")).toBe(1);
+  });
+
+  it("rechaza un duplicado que solo difiere en tildes y ñ", async () => {
+    const first = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "Ñandú" })
+    );
+    expect(first.status).toBe(201);
+
+    const second = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "ñandu" })
+    );
+
+    expect(second.status).toBe(409);
+    expect(await second.json()).toEqual({ error: DUPLICATE_ERROR });
+
+    // Este es el caso que justifica `name_key`: lower() de SQLite no quita tildes.
+    const ingredients = await listIngredientsE2();
+    expect(ingredients).toHaveLength(1);
+    expect(ingredients[0].name).toBe("Ñandú");
+    expect(ingredients[0].nameKey).toBe("nandu");
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+
+  it("guarda el nombre tal como lo escribió el usuario y la clave normalizada", async () => {
+    const ingredientId = await createIngredient({ name: "  Pollo  " });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.name).toBe("Pollo");
+    expect(ingredient.nameKey).toBe("pollo");
+  });
+
+  it("registra una compra sobre un ingrediente existente sin exigir nutrition", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await postJson("/api/ingredients", {
+      ingredientId,
+      quantity: 5,
+      totalCost: 45000,
+      supplier: "Otro proveedor",
+      purchaseDate: "2026-12-02",
+    });
+
+    expect(response.status).toBe(201);
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.lots).toHaveLength(2);
+    expect(ingredient.lots[1].quantity).toBe(5);
+    // La compra no crea ni pisa la fila de nutrición del ingrediente.
+    expect(await countRows("ingredient_nutrition")).toBe(1);
+    expect(ingredient.nutrition).toEqual(FIXTURE_NUTRITION);
+  });
+});
+
+describe("API de ingredientes: regresión del alta atómica (etapa E2)", () => {
+  it("asigna la nutrición al ingrediente y no al id del lote cuando los ids ya divergen", async () => {
+    // Regresión: el alta usaba `last_insert_rowid()` para el `ingredient_id` del
+    // lote y de la nutrición. Como el lote se inserta antes que la nutrición,
+    // después de insertar el lote ese valor apunta al id DEL LOTE, no al del
+    // ingrediente. Con la base vacía ambos ids coinciden y el bug queda oculto;
+    // una compra previa los desincroniza y el alta fallaba con 500 por clave
+    // foránea rota. La nutrición debe apuntar siempre al id del ingrediente.
+    const ingredientA = await createIngredient();
+
+    // Compra sobre A: crea un segundo lote y hace que `ingredient_lots.id` deje
+    // de coincidir con `ingredients.id` en las altas siguientes.
+    const purchase = await postJson("/api/ingredients", {
+      ingredientId: ingredientA,
+      quantity: 5,
+      totalCost: 45000,
+      purchaseDate: "2026-12-02",
+    });
+    expect(purchase.status).toBe(201);
+
+    // B y C se crean con 201 (el helper exige 201). Con el bug, el alta de B ya
+    // devolvía 500 y no llegaba a existir.
+    const ingredientB = await createIngredient({
+      name: "Zanahoria",
+      category: "Verduras",
+    });
+    const ingredientC = await createIngredient({
+      name: "Morrón rojo",
+      category: "Verduras",
+      quantity: 3,
+      totalCost: 4500,
+    });
+
+    expect(new Set([ingredientA, ingredientB, ingredientC]).size).toBe(3);
+
+    const ingredients = await listIngredientsE2();
+    const lotB = findIngredient(ingredients, ingredientB).lots[0];
+    const lotC = findIngredient(ingredients, ingredientC).lots[0];
+
+    // Condición que disparaba el bug: el id del lote recién creado no coincide
+    // con el id del ingrediente. Si coincidieran, el escenario no probaría nada.
+    expect(lotB.id).not.toBe(ingredientB);
+    expect(lotC.id).not.toBe(ingredientC);
+
+    // El lote apunta al ingrediente correcto.
+    expect(await lotIngredientId(lotB.id)).toBe(ingredientB);
+    expect(await lotIngredientId(lotC.id)).toBe(ingredientC);
+
+    // La nutrición apunta al ingrediente y no al id del lote.
+    const nutritionRows = await env.viandas_pro_db
+      .prepare(
+        "SELECT ingredient_id FROM ingredient_nutrition ORDER BY ingredient_id"
+      )
+      .all<{ ingredient_id: number }>();
+
+    expect(nutritionRows.results.map((row) => row.ingredient_id)).toEqual([
+      ingredientA,
+      ingredientB,
+      ingredientC,
+    ]);
+
+    // El listado devuelve los tres con su nutrición completa y correcta.
+    for (const id of [ingredientA, ingredientB, ingredientC]) {
+      expect(findIngredient(ingredients, id).nutrition).toEqual(
+        FIXTURE_NUTRITION
+      );
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E2: edición, baja y compras
+// ---------------------------------------------------------------------------
+
+const NUTRITION_REQUIRED_ERROR =
+  "Faltan o son inválidos los datos nutricionales del ingrediente. Cargá calorías, proteínas, carbohidratos y grasas por 100 g (pueden ser 0).";
+
+/**
+ * Payload de edición: a diferencia del alta, no lleva datos de compra y el
+ * servidor exige el cuerpo completo (nombre, unidad, stock y nutrición).
+ */
+function editIngredientBody(
+  overrides: Record<string, unknown> = {}
+): Record<string, unknown> {
+  return {
+    name: "Pechuga de pollo",
+    category: "Carnes",
+    unit: "kg",
+    minStock: 2,
+    gramsPerUnit: null,
+    gramsPerMl: null,
+    nutrition: { ...FIXTURE_NUTRITION },
+    ...overrides,
+  };
+}
+
+async function putIngredient(
+  id: number | string,
+  body: unknown
+): Promise<Response> {
+  return api(`/api/ingredients/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Inserta un ingrediente por SQL directo: sin lote y sin `name_key`. */
+async function insertIngredientDirect(
+  name: string,
+  unit = "kg"
+): Promise<number> {
+  const inserted = await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO ingredients (name, category, unit, min_stock)
+       VALUES (?, ?, ?, ?)`
+    )
+    .bind(name, "Almacén", unit, 1)
+    .run();
+
+  return Number(inserted.meta.last_row_id);
+}
+
+async function insertNutritionFixture(ingredientId: number): Promise<void> {
+  await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO ingredient_nutrition
+       (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .bind(
+      ingredientId,
+      FIXTURE_NUTRITION.kcalPer100g,
+      FIXTURE_NUTRITION.proteinGPer100g,
+      FIXTURE_NUTRITION.carbsGPer100g,
+      FIXTURE_NUTRITION.fatGPer100g
+    )
+    .run();
+}
+
+type PurchaseApi = {
+  id: number;
+  ingredientId: number;
+  ingredientName: string;
+  ingredientUnit: string;
+  quantity: number;
+  remainingQuantity: number;
+  unitCost: number;
+  totalCost: number;
+  supplier: string;
+  purchaseDate: string;
+  expirationDate: string;
+  active: boolean;
+};
+
+const PURCHASE_KEYS = [
+  "active",
+  "expirationDate",
+  "id",
+  "ingredientId",
+  "ingredientName",
+  "ingredientUnit",
+  "purchaseDate",
+  "quantity",
+  "remainingQuantity",
+  "supplier",
+  "totalCost",
+  "unitCost",
+];
+
+async function listPurchases(query = ""): Promise<PurchaseApi[]> {
+  const response = await api(`/api/purchases${query}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as PurchaseApi[];
+}
+
+/** Registra una compra sobre un ingrediente existente (siempre exige 201). */
+async function addPurchase(
+  ingredientId: number,
+  overrides: Record<string, unknown> = {}
+): Promise<void> {
+  const response = await postJson("/api/ingredients", {
+    ingredientId,
+    quantity: 5,
+    totalCost: 45000,
+    purchaseDate: "2026-12-02",
+    ...overrides,
+  });
+
+  expect(response.status).toBe(201);
+}
+
+describe("API de ingredientes: edición (PUT, etapa E2)", () => {
+  it("actualiza datos maestros, nutrición y clave de nombre", async () => {
+    const ingredientId = await createIngredient();
+
+    const zeroNutrition: NutritionApi = {
+      kcalPer100g: 0,
+      proteinGPer100g: 0,
+      carbsGPer100g: 0,
+      fatGPer100g: 0,
+    };
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({
+        name: "  Pechuga de pavo  ",
+        category: "Aves",
+        minStock: 7,
+        gramsPerUnit: 250,
+        gramsPerMl: 1.02,
+        nutrition: zeroNutrition,
+      })
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Ingrediente actualizado correctamente.",
+      id: ingredientId,
+    });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.name).toBe("Pechuga de pavo");
+    expect(ingredient.nameKey).toBe("pechuga de pavo");
+    expect(ingredient.category).toBe("Aves");
+    expect(ingredient.unit).toBe("kg");
+    expect(ingredient.minStock).toBe(7);
+    expect(ingredient.gramsPerUnit).toBe(250);
+    expect(ingredient.gramsPerMl).toBe(1.02);
+    expect(ingredient.nutrition).toEqual(zeroNutrition);
+  });
+
+  it("rechaza el nombre de otro ingrediente y no toca el original", async () => {
+    const chickenId = await createIngredient();
+    await createIngredient({
+      name: "Zanahoria",
+      category: "Verduras",
+      quantity: 2,
+      totalCost: 3000,
+    });
+
+    const response = await putIngredient(
+      chickenId,
+      editIngredientBody({ name: "Zanahoria" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: DUPLICATE_ERROR });
+
+    const chicken = findIngredient(await listIngredientsE2(), chickenId);
+
+    expect(chicken.name).toBe("Pechuga de pollo");
+    expect(chicken.nameKey).toBe("pechuga de pollo");
+    expect(chicken.category).toBe("Carnes");
+    expect(chicken.nutrition).toEqual(FIXTURE_NUTRITION);
+  });
+
+  it("acepta su propio nombre con otros espacios y mayúsculas", async () => {
+    const ingredientId = await createIngredient({ name: "Pollo" });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "  POLLO  " })
+    );
+
+    expect(response.status).toBe(200);
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.name).toBe("POLLO");
+    expect(ingredient.nameKey).toBe("pollo");
+  });
+
+  it("rechaza un duplicado que solo difiere en tildes y ñ", async () => {
+    await createIngredient({ name: "Ñandú" });
+    const polloId = await createIngredient({ name: "Pollo" });
+
+    const response = await putIngredient(
+      polloId,
+      editIngredientBody({ name: "ñandu" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: DUPLICATE_ERROR });
+
+    const pollo = findIngredient(await listIngredientsE2(), polloId);
+
+    expect(pollo.name).toBe("Pollo");
+    expect(pollo.nameKey).toBe("pollo");
+  });
+
+  it("rechaza cambiar la unidad cuando el ingrediente ya tiene compras", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ unit: "g" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "No se puede cambiar la unidad de un ingrediente que ya tiene compras registradas.",
+    });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.unit).toBe("kg");
+  });
+
+  it("permite cambiar la unidad cuando el ingrediente no tiene compras", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "Lentejas", unit: "g", category: "Almacén" })
+    );
+
+    expect(response.status).toBe(200);
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.unit).toBe("g");
+    expect(ingredient.name).toBe("Lentejas");
+    expect(ingredient.nameKey).toBe("lentejas");
+    expect(ingredient.lots).toEqual([]);
+  });
+
+  it("rechaza una unidad inválida sin escribir cambios", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ unit: "lb" })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "La unidad no es válida. Usá kg, g, l, ml o unidades.",
+    });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.unit).toBe("kg");
+  });
+
+  it("rechaza la edición sin nutrition y conserva nombre y nutrición", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({
+        name: "Pechuga editada",
+        nutrition: undefined,
+      })
+    );
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: NUTRITION_REQUIRED_ERROR,
+    });
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.name).toBe("Pechuga de pollo");
+    expect(ingredient.nameKey).toBe("pechuga de pollo");
+    expect(ingredient.nutrition).toEqual(FIXTURE_NUTRITION);
+  });
+
+  it("rechaza nutrición negativa, densidad cero y stock mínimo negativo sin escribir", async () => {
+    const ingredientId = await createIngredient();
+
+    const invalidCases: Array<{
+      body: Record<string, unknown>;
+      error: RegExp;
+    }> = [
+      {
+        body: { nutrition: { ...FIXTURE_NUTRITION, kcalPer100g: -1 } },
+        error: /datos nutricionales/i,
+      },
+      {
+        body: { gramsPerMl: 0 },
+        error: /densidad/i,
+      },
+      {
+        body: { minStock: -1 },
+        error: /stock mínimo/i,
+      },
+    ];
+
+    for (const invalidCase of invalidCases) {
+      const response = await putIngredient(
+        ingredientId,
+        editIngredientBody({
+          name: "Pechuga editada",
+          ...invalidCase.body,
+        })
+      );
+
+      expect(response.status).toBe(400);
+      const payload = (await response.json()) as { error: string };
+      expect(payload.error).toMatch(invalidCase.error);
+    }
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.name).toBe("Pechuga de pollo");
+    expect(ingredient.nutrition).toEqual(FIXTURE_NUTRITION);
+    expect(ingredient.minStock).toBe(2);
+    expect(ingredient.gramsPerMl).toBeNull();
+  });
+
+  it("responde 404 sin el ingrediente, 400 con id 0 y 404 con id no numérico", async () => {
+    const ingredientId = await createIngredient();
+
+    const missing = await putIngredient(
+      ingredientId + 1000,
+      editIngredientBody()
+    );
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+
+    const zero = await putIngredient(0, editIngredientBody());
+    expect(zero.status).toBe(400);
+    expect(await zero.json()).toEqual({
+      error: "ID de ingrediente inválido.",
+    });
+
+    const notANumber = await putIngredient("abc", editIngredientBody());
+    expect(notANumber.status).toBe(404);
+    expect(await notANumber.json()).toEqual({
+      error: "Ruta no encontrada.",
+    });
+  });
+
+  it("no altera los lotes ni el valor de inventario", async () => {
+    const ingredientId = await createIngredient();
+    const before = findIngredient(await listIngredientsE2(), ingredientId);
+    const valueBefore = before.lots.reduce(
+      (total, lot) => total + lot.remainingQuantity * lot.unitCost,
+      0
+    );
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({
+        name: "Pechuga de pollo premium",
+        minStock: 9,
+        gramsPerUnit: 1200,
+        gramsPerMl: 1.01,
+      })
+    );
+
+    expect(response.status).toBe(200);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+    const valueAfter = after.lots.reduce(
+      (total, lot) => total + lot.remainingQuantity * lot.unitCost,
+      0
+    );
+
+    expect(after.lots).toEqual(before.lots);
+    expect(valueAfter).toBe(valueBefore);
+  });
+});
+
+describe("API de ingredientes: baja (DELETE, etapa E2)", () => {
+  it("borra físicamente un ingrediente sin referencias y sin nutrición huérfana", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+    await insertNutritionFixture(ingredientId);
+
+    expect(await countRows("ingredient_nutrition")).toBe(1);
+
+    const response = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Ingrediente eliminado.",
+      deleted: true,
+      deactivated: false,
+    });
+
+    expect(await listIngredientsE2()).toEqual([]);
+    expect(await countRows("ingredients")).toBe(0);
+    expect(await countRows("ingredient_lots")).toBe(0);
+    expect(await countRows("ingredient_nutrition")).toBe(0);
+  });
+
+  it("desactiva un ingrediente con lotes y conserva el stock", async () => {
+    const ingredientId = await createIngredient();
+    const before = findIngredient(await listIngredientsE2(), ingredientId);
+    const remainingBefore = before.lots[0].remainingQuantity;
+
+    const response = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as {
+      message: string;
+      deleted: boolean;
+      deactivated: boolean;
+    };
+
+    expect(body.deleted).toBe(false);
+    expect(body.deactivated).toBe(true);
+    expect(body.message).toMatch(/desactivado/i);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(false);
+    expect(after.lots).toHaveLength(1);
+    expect(after.lots[0].remainingQuantity).toBe(remainingBefore);
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+
+  it("desactiva sin borrar un ingrediente usado en una receta aunque no tenga lotes", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    const recipeResponse = await postJson("/api/recipes", {
+      name: "Guiso de lentejas",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(recipeResponse.status).toBe(201);
+
+    const response = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(200);
+
+    const body = (await response.json()) as {
+      deleted: boolean;
+      deactivated: boolean;
+    };
+
+    expect(body.deleted).toBe(false);
+    expect(body.deactivated).toBe(true);
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.active).toBe(false);
+    expect(ingredient.lots).toEqual([]);
+
+    const recipesResponse = await api("/api/recipes");
+    const recipes = (await recipesResponse.json()) as Array<{
+      name: string;
+      ingredients: Array<{ ingredientId: number; quantity: number }>;
+    }>;
+
+    expect(recipes).toHaveLength(1);
+    expect(recipes[0].name).toBe("Guiso de lentejas");
+    expect(recipes[0].ingredients).toEqual([{ ingredientId, quantity: 1 }]);
+  });
+
+  it("devuelve 404 sin el ingrediente y es idempotente en la baja lógica", async () => {
+    const missing = await api("/api/ingredients/9999", { method: "DELETE" });
+
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+
+    const ingredientId = await createIngredient();
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await api(`/api/ingredients/${ingredientId}`, {
+        method: "DELETE",
+      });
+
+      expect(response.status).toBe(200);
+
+      const body = (await response.json()) as {
+        deleted: boolean;
+        deactivated: boolean;
+      };
+
+      expect(body.deleted).toBe(false);
+      expect(body.deactivated).toBe(true);
+    }
+
+    const ingredient = findIngredient(
+      await listIngredientsE2(),
+      ingredientId
+    );
+
+    expect(ingredient.active).toBe(false);
+    expect(await countRows("ingredients")).toBe(1);
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+
+  it("mantiene reservado el nombre de un ingrediente dado de baja", async () => {
+    const ingredientId = await createIngredient({ name: "Pollo" });
+
+    const deleted = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+
+    expect(deleted.status).toBe(200);
+
+    const response = await postJson(
+      "/api/ingredients",
+      ingredientBody({ name: "pollo" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: DUPLICATE_ERROR });
+    expect(await countRows("ingredients")).toBe(1);
+  });
+});
+
+describe("API de compras (GET /api/purchases, etapa E2)", () => {
+  it("devuelve una lista vacía cuando no hay compras", async () => {
+    expect(await listPurchases()).toEqual([]);
+  });
+
+  it("ordena por fecha descendente y luego por id, con todos los campos", async () => {
+    // Los dos ingredientes se crean ANTES de las compras extra: así el orden de
+    // este test no depende del bug de alta tras una compra que se reporta aparte.
+    const chickenId = await createIngredient();
+    const carrotId = await createIngredient({
+      name: "Zanahoria",
+      category: "Verduras",
+      quantity: 2,
+      totalCost: 3000,
+      supplier: "Verdulería",
+      purchaseDate: "2026-12-03",
+      expirationDate: "2026-12-18",
+    });
+
+    await addPurchase(chickenId, {
+      quantity: 5,
+      totalCost: 45000,
+      supplier: "Otro proveedor",
+      purchaseDate: "2026-12-05",
+      expirationDate: "2026-12-20",
+    });
+    await addPurchase(carrotId, {
+      quantity: 1,
+      totalCost: 2000,
+      purchaseDate: "2026-12-03",
+    });
+
+    const chicken = findIngredient(await listIngredientsE2(), chickenId);
+    const carrot = findIngredient(await listIngredientsE2(), carrotId);
+
+    const [chickenFirstLot, chickenSecondLot] = chicken.lots;
+    const [carrotFirstLot, carrotSecondLot] = carrot.lots;
+
+    const purchases = await listPurchases();
+
+    expect(purchases.map((purchase) => purchase.id)).toEqual([
+      chickenSecondLot.id,
+      carrotSecondLot.id,
+      carrotFirstLot.id,
+      chickenFirstLot.id,
+    ]);
+
+    for (const purchase of purchases) {
+      expect(Object.keys(purchase).sort()).toEqual([...PURCHASE_KEYS].sort());
+    }
+
+    expect(purchases[0]).toEqual({
+      id: chickenSecondLot.id,
+      ingredientId: chickenId,
+      ingredientName: "Pechuga de pollo",
+      ingredientUnit: "kg",
+      quantity: 5,
+      remainingQuantity: 5,
+      unitCost: 9000,
+      totalCost: 45000,
+      supplier: "Otro proveedor",
+      purchaseDate: "2026-12-05",
+      expirationDate: "2026-12-20",
+      active: true,
+    });
+
+    // Lote sin proveedor ni vencimiento: se completan con "" y no con null.
+    expect(purchases[1]).toEqual({
+      id: carrotSecondLot.id,
+      ingredientId: carrotId,
+      ingredientName: "Zanahoria",
+      ingredientUnit: "kg",
+      quantity: 1,
+      remainingQuantity: 1,
+      unitCost: 2000,
+      totalCost: 2000,
+      supplier: "",
+      purchaseDate: "2026-12-03",
+      expirationDate: "",
+      active: true,
+    });
+  });
+
+  it("reconstruye el total desde el costo unitario en compras con importes redondos", async () => {
+    const ingredientId = await createIngredient();
+
+    await addPurchase(ingredientId, {
+      quantity: 3,
+      totalCost: 1000,
+      purchaseDate: "2026-12-02",
+    });
+    await addPurchase(ingredientId, {
+      quantity: 2,
+      totalCost: 5000,
+      purchaseDate: "2026-12-03",
+    });
+
+    const purchases = await listPurchases(
+      `?ingredientId=${ingredientId}`
+    );
+
+    const threeUnits = purchases.find(
+      (purchase) => purchase.quantity === 3
+    );
+    const twoUnits = purchases.find((purchase) => purchase.quantity === 2);
+    const initial = purchases.find((purchase) => purchase.quantity === 10);
+
+    expect(threeUnits?.unitCost).toBe(333.333333);
+    expect(threeUnits?.totalCost).toBe(1000);
+    expect(twoUnits?.unitCost).toBe(2500);
+    expect(twoUnits?.totalCost).toBe(5000);
+    expect(initial?.totalCost).toBe(80000);
+  });
+
+  it("filtra por ingrediente y rechaza ids inválidos", async () => {
+    const chickenId = await createIngredient();
+    await createIngredient({
+      name: "Zanahoria",
+      category: "Verduras",
+      quantity: 2,
+      totalCost: 3000,
+    });
+    await addPurchase(chickenId, {
+      quantity: 4,
+      totalCost: 6000,
+      purchaseDate: "2026-12-04",
+    });
+    const withoutLotsId = await insertIngredientDirect("Lentejas");
+
+    const chickenPurchases = await listPurchases(
+      `?ingredientId=${chickenId}`
+    );
+
+    expect(chickenPurchases).toHaveLength(2);
+    expect(
+      chickenPurchases.every(
+        (purchase) => purchase.ingredientId === chickenId
+      )
+    ).toBe(true);
+
+    expect(await listPurchases(`?ingredientId=${withoutLotsId}`)).toEqual([]);
+
+    for (const value of ["abc", "0"]) {
+      const response = await api(`/api/purchases?ingredientId=${value}`);
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: "ID de ingrediente inválido.",
+      });
+    }
+  });
+
+  it("sigue mostrando las compras de un ingrediente dado de baja", async () => {
+    const ingredientId = await createIngredient();
+
+    const deleted = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+
+    expect(deleted.status).toBe(200);
+
+    const purchases = await listPurchases(
+      `?ingredientId=${ingredientId}`
+    );
+
+    expect(purchases).toHaveLength(1);
+    expect(purchases[0].ingredientName).toBe("Pechuga de pollo");
+    expect(purchases[0].remainingQuantity).toBe(10);
+    expect(purchases[0].active).toBe(false);
+  });
+});
+
+describe("Rutas y métodos (caracterización previa al refactor)", () => {
+  it("responde OPTIONS con los métodos CORS permitidos", async () => {
+    const response = await api("/api/ingredients", { method: "OPTIONS" });
+
+    expect(response.status).toBe(200);
+    const allowMethods = response.headers.get("Access-Control-Allow-Methods");
+
+    expect(allowMethods).not.toBeNull();
+    expect(allowMethods).toContain("GET");
+    expect(allowMethods).toContain("POST");
+    expect(allowMethods).toContain("PUT");
+    expect(allowMethods).toContain("DELETE");
+    expect(allowMethods).toContain("OPTIONS");
+  });
+
+  it("responde 405 a PUT /api/recipes", async () => {
+    const response = await api("/api/recipes", { method: "PUT" });
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+  });
+
+  it("responde 405 a DELETE /api/purchases", async () => {
+    const response = await api("/api/purchases", { method: "DELETE" });
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+  });
+
+  it("responde 405 a POST /api/ingredients/1", async () => {
+    const response = await api("/api/ingredients/1", { method: "POST" });
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+  });
+
+  it("responde 404 a GET /api/ingredients/abc", async () => {
+    const response = await api("/api/ingredients/abc");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Ruta no encontrada." });
+  });
+
+  it("responde 400 a GET /api/ingredients/0", async () => {
+    const response = await api("/api/ingredients/0");
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "ID de ingrediente inválido.",
+    });
+  });
+
+  it("responde 405 a GET /api/ingredients/1", async () => {
+    const response = await api("/api/ingredients/1");
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+  });
+
+  it("responde 404 a GET /api/no-existe", async () => {
+    const response = await api("/api/no-existe");
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "Ruta no encontrada." });
+  });
+});
