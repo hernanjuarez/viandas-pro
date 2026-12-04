@@ -1,7 +1,7 @@
 # Viandas Pro — Contexto del proyecto y reglas de desarrollo
 
 > Fuente de verdad para cualquier agente o desarrollador que trabaje en este repositorio.
-> Última actualización: 2026-12-01 (cierre de E0 y E1 sobre la auditoría de `ec183be`).
+> Última actualización: 2026-12-03 (cierre de N3 y N4 sobre E2).
 > Si una decisión de producto cambia, actualizar este archivo antes de programar.
 
 ---
@@ -30,7 +30,7 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 
 | Módulo | Estado | Evidencia |
 |---|---|---|
-| Ingredientes e inventario | API funcional; UI parcial | `GET/POST/PUT/DELETE /api/ingredients` (`src/server/ingredients.ts`, `ingredient.ts`, `ingredients-data.ts`); edición, baja lógica, reactivación (`active: true`) y cambio de unidad solo sin compras ni recetas; stock físico/disponible/vencido, costo promedio ponderado por `remaining_quantity`, valor de inventario y detalle de lotes (`src/App.tsx`). Falta la UI de edición y reactivación. Las compras y las recetas nuevas ya rechazan ingredientes inactivos (N3) |
+| Ingredientes e inventario | API y UI funcionales | `GET/POST/PUT/DELETE /api/ingredients` (`src/server/ingredients.ts`, `ingredient.ts`, `ingredients-data.ts`); edición, baja lógica, reactivación (`active: true`) y cambio de unidad solo sin compras ni recetas; stock físico/disponible/vencido, costo promedio ponderado por `remaining_quantity`, valor de inventario y detalle de lotes (`src/App.tsx`). La UI permite editar y reactivar desde el detalle, muestra badges Activo/Inactivo y excluye inactivos de los selectores de compra y receta (N4). Las compras y las recetas nuevas ya rechazan ingredientes inactivos (N3) |
 | Compras | Funcional | Cada compra crea un lote con `remaining_quantity = quantity` y `unit_cost = total / cantidad` redondeado a 6 decimales; modal con confirmación |
 | Recetas | Alta + listado | `GET/POST /api/recipes`; el formulario pide gramos, mililitros o unidades, convierte a la unidad del ingrediente y muestra costo total y por vianda con el promedio del stock |
 | Módulos compartidos | Funcional y testeado | `src/shared/money.ts`, `units.ts`, `fifo.ts`, `costs.ts`, `dates.ts` |
@@ -55,23 +55,23 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 | E2-a | No se podía reactivar un ingrediente dado de baja | `PUT /api/ingredients/:id` con `{ "active": true }` reactiva de forma idempotente y conserva lotes, nutrición, nombre, unidad y costos; `active: false` se rechaza y la baja sigue siendo `DELETE` | E2 |
 | E2-b | La unidad solo se bloqueaba por compras | El cambio de unidad se rechaza si hay compras **o** filas en `recipe_ingredients`; si la unidad no cambia, la edición se permite | E2 |
 | E2-c (N3) | Se podía comprar y crear recetas con ingredientes inactivos | `POST /api/ingredients` (compra sobre existente) y `POST /api/recipes` responden `409` si el ingrediente está inactivo, sin crear lote, cabecera ni líneas; los ingredientes inexistentes conservan `404`/`400` | E2 |
+| E2-d (N4) | La UI no permitía editar ni reactivar ingredientes | El detalle ofrece Editar y Reactivar; la edición reutiliza `PUT` con datos maestros, `gramsPerMl` y nutrición (sin `active`) y la reactivación envía solo `{ "active": true }`. Listado y detalle muestran badge Activo/Inactivo; los selectores de compra y receta solo muestran activos y los inactivos quedan fuera de la alerta de stock bajo | E2 |
 
 ### 2.3 Pendientes conocidos
 
 | # | Severidad | Problema | Etapa |
 |---|---|---|---|
 | E7 | Media | `POST /api/ingredients` y `POST /api/recipes` insertan cabecera y detalle sin `batch()` | E2 / E7 |
-| E12 | Baja | El aviso de duplicado ya existe en la API (`name_key` + 409); falta aplicar `0005` para la garantía de esquema y mostrar el aviso en la UI | E2 |
+| E12 | Baja | El aviso de duplicado ya existe en la API (`name_key` + 409) y el formulario de edición lo muestra dentro del modal; falta aplicar `0005` para la garantía de esquema | E2 |
 | N1 | Baja | El formulario de recetas no valida duplicados de ingrediente ni muestra el costo en el listado | E3 |
 | N2 | Baja | `getExpirationStatus` de la UI todavía calcula “hoy” con la hora local del navegador en vez de `todayInArgentina()` | E2 |
-| N4 | Media | La UI no permite editar ni reactivar ingredientes; por ahora solo lista y registra compras | E3 / E8 |
 | N5 | Alta | Las migraciones `0005_e2_ingredients.sql` y `0006_nutrition.sql` no se aplicaron a la base local ni a la remota; requieren autorización explícita | E2 |
 
 ### 2.4 Cobertura del MVP
 
 | Requisito | Cobertura |
 |---|---|
-| Ingredientes e inventario | ~90 % (API de edición, baja, reactivación y cambio de unidad condicionado; falta UI y ajustes) |
+| Ingredientes e inventario | ~95 % (API y UI de edición, baja, reactivación, cambio de unidad condicionado, badges y filtrado de selectores) |
 | Compras y costos | ~60 % (sin historial global ni edición) |
 | Recetas y costo por porción | ~65 % (alta con conversión y costo correcto, listado básico; falta detalle y edición) |
 | Esquema de datos | Definido en migraciones `0001`–`0006`; base local aplicada hasta `0004` |
@@ -157,6 +157,7 @@ Cada venta registra:
 - Una **edición completa** que no envía `active: true` conserva el estado actual del ingrediente (no reactiva por accidente).
 - **Cambio de unidad:** la unidad de un ingrediente solo se puede cambiar si no tiene compras ni filas en `recipe_ingredients`. Si tiene cualquiera de las dos relaciones, la API responde `409` con un mensaje específico y **no modifica ningún otro campo** del mismo `PUT`.
 - **Uso de inactivos (N3):** un ingrediente desactivado no se puede comprar ni asociar a una receta nueva. Ambos casos responden `409` sin escribir: la compra no crea lote y la receta no crea cabecera ni líneas. Los datos y las cantidades se validan antes que el estado, y el mensaje de receta incluye el nombre del ingrediente. `GET` y las recetas históricas no se bloquean.
+- **UI de administración (N4):** el listado y el detalle muestran un badge Activo/Inactivo; los inactivos siguen visibles y clicables. Desde el detalle se puede editar (PUT con datos maestros, `gramsPerMl` y nutrición, sin `active`) y reactivar (`PUT { "active": true }`). Los selectores de compra y receta solo ofrecen activos y explican cuando no hay ninguno. Los inactivos quedan fuera de la alerta de stock bajo pero siguen en el total registrado.
 
 **Regla:** nunca borrar físicamente un ingrediente o una receta que tenga compras, producciones o ventas asociadas. La UI debe explicar por qué no se puede borrar y ofrecer desactivarlo.
 
@@ -192,6 +193,7 @@ El menú tendrá únicamente:
 | D13 | Una edición completa sin `active: true` conserva el estado actual del ingrediente. |
 | D14 | La unidad es inmutable si el ingrediente tiene compras o filas en `recipe_ingredients`; sin esas relaciones, se puede cambiar. |
 | D15 | Bloquear compras y recetas nuevas con ingredientes inactivos se implementó como N3: `409`, sin escrituras, validando datos y cantidades antes del estado; el mensaje de receta incluye el nombre. |
+| D16 | N4: badge Activo/Inactivo junto al nombre; Editar y Reactivar viven en el detalle, no por fila; no se agrega botón de baja; la edición no envía `active` y la reactivación usa solo `{ "active": true }`; los inactivos se excluyen de selectores y de la alerta de stock bajo, pero se mantienen en el total registrado. |
 
 ---
 
@@ -435,9 +437,8 @@ Reglas de UI:
 | E7 | Dashboard real y estadísticas básicas del período | E6 | Pendiente |
 | E8 | Refactor de UI, QA integral, datos demo, documentación y deploy | E7 | Pendiente |
 
-> **Estado de E2 (2026-12-03):** reactivación, cambio de unidad y bloqueo de compras/recetas nuevas con ingredientes inactivos (N3) **completados y aprobados**. Quedan pendientes, explícitamente:
-> 1. Interfaz para editar y reactivar ingredientes y filtrar inactivos en los selects (ver N4).
-> 2. Aplicar las migraciones `0005_e2_ingredients.sql` y `0006_nutrition.sql`, que requiere autorización explícita (ver N5).
+> **Estado de E2 (2026-12-03):** reactivación, cambio de unidad, bloqueo de compras/recetas nuevas con ingredientes inactivos (N3) y la UI de administración de ingredientes (N4) **completados**. Queda pendiente, explícitamente:
+> 1. Aplicar las migraciones `0005_e2_ingredients.sql` y `0006_nutrition.sql`, que requiere autorización explícita (ver N5). La verificación visual de N4 también queda pendiente hasta entonces.
 
 ---
 

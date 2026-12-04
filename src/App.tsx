@@ -50,6 +50,13 @@ type PurchaseLot = {
   expirationDate: string;
 };
 
+type IngredientNutrition = {
+  kcalPer100g: number;
+  proteinGPer100g: number;
+  carbsGPer100g: number;
+  fatGPer100g: number;
+};
+
 type Ingredient = {
   id: number;
   name: string;
@@ -57,6 +64,9 @@ type Ingredient = {
   unit: string;
   minStock: number;
   gramsPerUnit: number | null;
+  gramsPerMl: number | null;
+  nutrition: IngredientNutrition | null;
+  active: boolean;
   lots: PurchaseLot[];
 };
 type RecipeIngredient = {
@@ -113,6 +123,24 @@ const emptyForm = {
   expirationDate: "",
   minStock: "",
   gramsPerUnit: "",
+};
+
+/**
+ * Formulario de edición: solo datos maestros + nutrición. La compra inicial no
+ * se edita acá (los lotes son historial) y `gramsPerMl` se conserva aunque no
+ * se muestre como campo.
+ */
+const emptyEditForm = {
+  name: "",
+  category: "",
+  unit: "kg",
+  minStock: "",
+  gramsPerUnit: "",
+  gramsPerMl: "",
+  kcalPer100g: "",
+  proteinGPer100g: "",
+  carbsGPer100g: "",
+  fatGPer100g: "",
 };
 function App() {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);
@@ -173,6 +201,20 @@ function App() {
     void loadData();
   }, [loadData]);
 
+  /** Recarga el listado y devuelve los datos ya normalizados por la API. */
+  const reloadIngredients = useCallback(async (): Promise<Ingredient[]> => {
+    const response = await fetch("/api/ingredients");
+
+    if (!response.ok) {
+      throw new Error("No se pudo actualizar la lista.");
+    }
+
+    const data = (await response.json()) as Ingredient[];
+    setIngredients(data);
+
+    return data;
+  }, []);
+
   const [ingredientSearch, setIngredientSearch] = useState("");
   const [showIngredientForm, setShowIngredientForm] = useState(false);
   const [showPurchaseForm, setShowPurchaseForm] = useState(false);
@@ -187,6 +229,12 @@ function App() {
   const [activeSection, setActiveSection] = useState("Dashboard");
 
   const [formData, setFormData] = useState(emptyForm);
+  const [editingIngredient, setEditingIngredient] =
+    useState<Ingredient | null>(null);
+  const [editForm, setEditForm] = useState(emptyEditForm);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [reactivating, setReactivating] = useState(false);
 
   // Stock físico: todo lo que queda en los lotes, incluidos los vencidos.
   // La lógica de sumas y promedios vive en src/shared/.
@@ -232,11 +280,34 @@ const getExpirationStock = (
   const getLatestSupplier = (ingredient: Ingredient) =>
     ingredient.lots[ingredient.lots.length - 1]?.supplier || "";
 
+  const isIngredientUsedInRecipe = (ingredientId: number) =>
+    recipes.some((recipe) =>
+      recipe.ingredients.some((item) => item.ingredientId === ingredientId)
+    );
+
+  // La unidad es inmutable si hay compras o recetas: mismo criterio que la API.
+  const canChangeIngredientUnit = (ingredient: Ingredient) =>
+    ingredient.lots.length === 0 &&
+    !isIngredientUsedInRecipe(ingredient.id);
+
+  const activeIngredients = ingredients.filter(
+    (ingredient) => ingredient.active
+  );
+
+  const availableRecipeIngredients = activeIngredients.filter(
+    (ingredient) =>
+      !recipeData.ingredients.some(
+        (item) => item.ingredientId === ingredient.id
+      )
+  );
+
   const filteredIngredients = ingredients.filter((ingredient) =>
     ingredient.name.toLowerCase().includes(ingredientSearch.toLowerCase())
   );
 
   const lowStockCount = ingredients.filter((ingredient) => {
+  if (!ingredient.active) return false;
+
   const stock = getStock(ingredient);
   const expiredStock = getExpirationStock(ingredient, "Vencido");
   const availableStock = stock - expiredStock;
@@ -314,7 +385,189 @@ const getExpirationStock = (
     }
   };
 
+  const openEditIngredient = (ingredient: Ingredient) => {
+    setEditForm({
+      name: ingredient.name,
+      category: ingredient.category,
+      unit: ingredient.unit,
+      minStock: String(ingredient.minStock),
+      gramsPerUnit:
+        ingredient.gramsPerUnit === null ? "" : String(ingredient.gramsPerUnit),
+      gramsPerMl:
+        ingredient.gramsPerMl === null ? "" : String(ingredient.gramsPerMl),
+      kcalPer100g:
+        ingredient.nutrition === null
+          ? ""
+          : String(ingredient.nutrition.kcalPer100g),
+      proteinGPer100g:
+        ingredient.nutrition === null
+          ? ""
+          : String(ingredient.nutrition.proteinGPer100g),
+      carbsGPer100g:
+        ingredient.nutrition === null
+          ? ""
+          : String(ingredient.nutrition.carbsGPer100g),
+      fatGPer100g:
+        ingredient.nutrition === null
+          ? ""
+          : String(ingredient.nutrition.fatGPer100g),
+    });
+    setEditError(null);
+    setEditingIngredient(ingredient);
+  };
 
+  const handleUpdateIngredient = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+
+    if (!editingIngredient) return;
+
+    const name = editForm.name.trim();
+    const minStock = Number(editForm.minStock);
+    const gramsPerUnit =
+      editForm.gramsPerUnit === "" ? null : Number(editForm.gramsPerUnit);
+    const gramsPerMl =
+      editForm.gramsPerMl === "" ? null : Number(editForm.gramsPerMl);
+
+    if (!name || !editForm.category) {
+      setEditError("Completá el nombre y la categoría del ingrediente.");
+      return;
+    }
+
+    if (!Number.isFinite(minStock) || minStock < 0) {
+      setEditError("El stock mínimo debe ser un número mayor o igual a cero.");
+      return;
+    }
+
+    if (
+      gramsPerUnit !== null &&
+      (!Number.isFinite(gramsPerUnit) || gramsPerUnit <= 0)
+    ) {
+      setEditError("El peso por unidad debe ser mayor que cero.");
+      return;
+    }
+
+    if (
+      gramsPerMl !== null &&
+      (!Number.isFinite(gramsPerMl) || gramsPerMl <= 0)
+    ) {
+      setEditError("La densidad debe ser mayor que cero.");
+      return;
+    }
+
+    const nutritionInputs = [
+      editForm.kcalPer100g,
+      editForm.proteinGPer100g,
+      editForm.carbsGPer100g,
+      editForm.fatGPer100g,
+    ];
+
+    if (nutritionInputs.some((value) => value.trim() === "")) {
+      setEditError(
+        "Completá los cuatro valores nutricionales por 100 g (pueden ser 0)."
+      );
+      return;
+    }
+
+    const nutrition = {
+      kcalPer100g: Number(editForm.kcalPer100g),
+      proteinGPer100g: Number(editForm.proteinGPer100g),
+      carbsGPer100g: Number(editForm.carbsGPer100g),
+      fatGPer100g: Number(editForm.fatGPer100g),
+    };
+
+    if (
+      Object.values(nutrition).some(
+        (value) => !Number.isFinite(value) || value < 0
+      )
+    ) {
+      setEditError(
+        "Los valores nutricionales deben ser números mayores o iguales a cero."
+      );
+      return;
+    }
+
+    setSavingEdit(true);
+    setEditError(null);
+
+    try {
+      const response = await fetch(
+        `/api/ingredients/${editingIngredient.id}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name,
+            category: editForm.category,
+            unit: editForm.unit,
+            minStock,
+            gramsPerUnit,
+            gramsPerMl,
+            nutrition,
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const errorData = (await response.json()) as { error?: string };
+        throw new Error(
+          errorData.error || "No se pudo actualizar el ingrediente."
+        );
+      }
+
+      const refreshed = await reloadIngredients();
+      const updated =
+        refreshed.find(
+          (ingredient) => ingredient.id === editingIngredient.id
+        ) ?? null;
+
+      setSelectedIngredient(updated);
+      setEditingIngredient(null);
+    } catch (error) {
+      setEditError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo actualizar el ingrediente."
+      );
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleReactivateIngredient = async () => {
+    if (!selectedIngredient || selectedIngredient.active) return;
+
+    const ingredientId = selectedIngredient.id;
+    setReactivating(true);
+
+    try {
+      const response = await fetch(`/api/ingredients/${ingredientId}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        // Reactivación mínima: el backend conserva lotes, nutrición y costos.
+        body: JSON.stringify({ active: true }),
+      });
+
+      if (!response.ok) {
+        const errorData = (await response.json()) as { error?: string };
+        throw new Error(
+          errorData.error || "No se pudo reactivar el ingrediente."
+        );
+      }
+
+      const refreshed = await reloadIngredients();
+      setSelectedIngredient(
+        refreshed.find((ingredient) => ingredient.id === ingredientId) ?? null
+      );
+    } catch (error) {
+      alert(
+        error instanceof Error
+          ? error.message
+          : "No se pudo reactivar el ingrediente."
+      );
+    } finally {
+      setReactivating(false);
+    }
+  };
 
 const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
   e.preventDefault();
@@ -339,6 +592,13 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
 
   if (!ingredient) {
     alert("No se encontró el ingrediente seleccionado.");
+    return;
+  }
+
+  if (!ingredient.active) {
+    alert(
+      "El ingrediente está desactivado. Reactivalo antes de registrar una compra."
+    );
     return;
   }
 
@@ -430,6 +690,13 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
     if (!ingredient) {
       alert(
         "Uno de los ingredientes ya no está disponible. Volvé a cargar la receta."
+      );
+      return;
+    }
+
+    if (!ingredient.active) {
+      alert(
+        `El ingrediente ${ingredient.name} está desactivado. Reactivalo antes de guardar la receta.`
       );
       return;
     }
@@ -851,7 +1118,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                       <th>Costo por unidad</th>
                       <th>Valor del stock</th>
                       <th>Proveedor</th>
-                      <th>Estado</th>
+                      <th>Estado del stock</th>
                     </tr>
                   </thead>
 
@@ -869,7 +1136,16 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
   onClick={() => setSelectedIngredient(ingredient)}
   className="clickable-row"
 >
-                            <td>{ingredient.name}</td>
+                            <td>
+                              {ingredient.name}
+                              <span
+                                className={`ingredient-status ${
+                                  ingredient.active ? "active" : "inactive"
+                                }`}
+                              >
+                                {ingredient.active ? "Activo" : "Inactivo"}
+                              </span>
+                            </td>
                             <td>{ingredient.category}</td>
                             <td>
   <strong>
@@ -1051,19 +1327,26 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
   >
     <option value="">Elegí un ingrediente</option>
 
-    {ingredients
-      .filter(
-        (ingredient) =>
-          !recipeData.ingredients.some(
-            (item) => item.ingredientId === ingredient.id
-          )
-      )
-      .map((ingredient) => (
-        <option key={ingredient.id} value={ingredient.id}>
-          {ingredient.name}
-        </option>
-      ))}
+    {availableRecipeIngredients.map((ingredient) => (
+      <option key={ingredient.id} value={ingredient.id}>
+        {ingredient.name}
+      </option>
+    ))}
   </select>
+
+  {activeIngredients.length === 0 && (
+    <small className="form-hint">
+      No hay ingredientes activos. Reactivá uno desde el inventario para crear
+      recetas.
+    </small>
+  )}
+
+  {activeIngredients.length > 0 &&
+    availableRecipeIngredients.length === 0 && (
+      <small className="form-hint">
+        Ya agregaste todos los ingredientes activos a esta receta.
+      </small>
+    )}
 
   <button
     type="button"
@@ -1450,12 +1733,19 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
             Seleccionar ingrediente
           </option>
 
-          {ingredients.map((ingredient) => (
+          {activeIngredients.map((ingredient) => (
             <option key={ingredient.id} value={ingredient.id}>
               {ingredient.name}
             </option>
           ))}
         </select>
+
+        {activeIngredients.length === 0 && (
+          <small className="form-hint">
+            No hay ingredientes activos. Reactivá uno desde el inventario para
+            registrar compras.
+          </small>
+        )}
 
         <div className="form-grid">
           <div>
@@ -1567,17 +1857,47 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
     >
       <div className="modal-header">
         <div>
-          <h2>{selectedIngredient.name}</h2>
+          <h2>
+            {selectedIngredient.name}
+            <span
+              className={`ingredient-status ${
+                selectedIngredient.active ? "active" : "inactive"
+              }`}
+            >
+              {selectedIngredient.active ? "Activo" : "Inactivo"}
+            </span>
+          </h2>
           <p>Historial de compras</p>
         </div>
 
-        <button
-          type="button"
-          className="modal-close"
-          onClick={() => setSelectedIngredient(null)}
-        >
-          ×
-        </button>
+        <div className="modal-header-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => openEditIngredient(selectedIngredient)}
+          >
+            Editar
+          </button>
+
+          {!selectedIngredient.active && (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={handleReactivateIngredient}
+              disabled={reactivating}
+            >
+              {reactivating ? "Reactivando..." : "Reactivar"}
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="modal-close"
+            onClick={() => setSelectedIngredient(null)}
+          >
+            ×
+          </button>
+        </div>
       </div>
 
       <div className="stats-grid">
@@ -1675,6 +1995,225 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
           </tbody>
         </table>
       </div>
+    </div>
+  </div>
+)}
+{editingIngredient && (
+  <div className="modal-overlay">
+    <div className="ingredient-modal">
+      <div className="modal-header">
+        <div>
+          <h2>Editar ingrediente</h2>
+          <p>Actualizá los datos de {editingIngredient.name}</p>
+        </div>
+
+        <button
+          type="button"
+          className="modal-close"
+          onClick={() => setEditingIngredient(null)}
+        >
+          ×
+        </button>
+      </div>
+
+      <form className="ingredient-form" onSubmit={handleUpdateIngredient}>
+        {editError && (
+          <div className="form-error-banner" role="alert">
+            {editError}
+          </div>
+        )}
+
+        <h3>Datos del ingrediente</h3>
+
+        <label>Nombre del ingrediente</label>
+        <input
+          type="text"
+          value={editForm.name}
+          onChange={(e) =>
+            setEditForm({ ...editForm, name: e.target.value })
+          }
+          required
+        />
+
+        <label>Categoría</label>
+        <select
+          value={editForm.category}
+          onChange={(e) =>
+            setEditForm({ ...editForm, category: e.target.value })
+          }
+          required
+        >
+          <option value="" disabled>
+            Seleccionar categoría
+          </option>
+          <option>Almacén</option>
+          <option>Carnes</option>
+          <option>Verduras</option>
+          <option>Lácteos</option>
+          <option>Condimentos</option>
+          <option>Otros</option>
+        </select>
+
+        <div className="form-grid">
+          <div>
+            <label>Unidad</label>
+            <select
+              value={editForm.unit}
+              onChange={(e) =>
+                setEditForm({ ...editForm, unit: e.target.value })
+              }
+              disabled={!canChangeIngredientUnit(editingIngredient)}
+            >
+              <option value="kg">Kilogramos</option>
+              <option value="g">Gramos</option>
+              <option value="l">Litros</option>
+              <option value="ml">Mililitros</option>
+              <option value="unidades">Unidades</option>
+            </select>
+
+            {!canChangeIngredientUnit(editingIngredient) && (
+              <small className="form-hint">
+                No se puede cambiar la unidad porque el ingrediente tiene
+                compras o recetas asociadas.
+              </small>
+            )}
+          </div>
+
+          <div>
+            <label>Stock mínimo</label>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={editForm.minStock}
+              onChange={(e) =>
+                setEditForm({ ...editForm, minStock: e.target.value })
+              }
+              required
+            />
+          </div>
+        </div>
+
+        {editForm.unit === "unidades" && (
+          <div className="form-group">
+            <label>Peso por unidad (en gramos)</label>
+            <input
+              type="number"
+              min="0.01"
+              step="0.01"
+              placeholder="Ej: 50"
+              value={editForm.gramsPerUnit}
+              onChange={(e) =>
+                setEditForm({
+                  ...editForm,
+                  gramsPerUnit: e.target.value,
+                })
+              }
+            />
+            <small>Ejemplo: si cada huevo pesa 50 gramos, ingresá 50.</small>
+          </div>
+        )}
+
+        <div className="form-divider"></div>
+
+        <h3>Nutrición por 100 g</h3>
+
+        {editingIngredient.nutrition === null && (
+          <small className="form-hint">
+            Este ingrediente no tiene nutrición cargada. Completá los cuatro
+            valores para poder guardar.
+          </small>
+        )}
+
+        <div className="form-grid">
+          <div>
+            <label>Calorías (kcal)</label>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={editForm.kcalPer100g}
+              onChange={(e) =>
+                setEditForm({
+                  ...editForm,
+                  kcalPer100g: e.target.value,
+                })
+              }
+              required
+            />
+          </div>
+
+          <div>
+            <label>Proteínas (g)</label>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={editForm.proteinGPer100g}
+              onChange={(e) =>
+                setEditForm({
+                  ...editForm,
+                  proteinGPer100g: e.target.value,
+                })
+              }
+              required
+            />
+          </div>
+
+          <div>
+            <label>Carbohidratos (g)</label>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={editForm.carbsGPer100g}
+              onChange={(e) =>
+                setEditForm({
+                  ...editForm,
+                  carbsGPer100g: e.target.value,
+                })
+              }
+              required
+            />
+          </div>
+
+          <div>
+            <label>Grasas (g)</label>
+            <input
+              type="number"
+              min="0"
+              step="any"
+              value={editForm.fatGPer100g}
+              onChange={(e) =>
+                setEditForm({
+                  ...editForm,
+                  fatGPer100g: e.target.value,
+                })
+              }
+              required
+            />
+          </div>
+        </div>
+
+        <div className="modal-actions">
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setEditingIngredient(null)}
+            disabled={savingEdit}
+          >
+            Cancelar
+          </button>
+
+          <button
+            type="submit"
+            className="primary-button"
+            disabled={savingEdit}
+          >
+            {savingEdit ? "Guardando..." : "Guardar cambios"}
+          </button>
+        </div>
+      </form>
     </div>
   </div>
 )}

@@ -733,6 +733,56 @@ a {
   color: #92400e;
 }
 
+/* Estado del ingrediente: activo/inactivo, separado del estado del stock. */
+.ingredient-status {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 20px;
+  padding: 4px 8px;
+  margin-left: 8px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  vertical-align: middle;
+}
+
+.ingredient-status.active {
+  background: #e7f0e9;
+  color: #245c43;
+}
+
+.ingredient-status.inactive {
+  background: #eef0ee;
+  color: #6b7a70;
+}
+
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.form-error-banner {
+  background: #fdebea;
+  border: 1px solid #f5c2be;
+  color: #9f3a34;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 12px;
+  margin-bottom: 14px;
+}
+
+.form-hint {
+  display: block;
+  margin-top: 6px;
+  color: #849188;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
 .inventory-empty {
   padding: 45px 20px;
   text-align: center;
