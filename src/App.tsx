@@ -123,6 +123,10 @@ const emptyForm = {
   expirationDate: "",
   minStock: "",
   gramsPerUnit: "",
+  kcalPer100g: "",
+  proteinGPer100g: "",
+  carbsGPer100g: "",
+  fatGPer100g: "",
 };
 
 /**
@@ -229,6 +233,7 @@ function App() {
   const [activeSection, setActiveSection] = useState("Dashboard");
 
   const [formData, setFormData] = useState(emptyForm);
+  const [formError, setFormError] = useState<string | null>(null);
   const [editingIngredient, setEditingIngredient] =
     useState<Ingredient | null>(null);
   const [editForm, setEditForm] = useState(emptyEditForm);
@@ -321,6 +326,7 @@ const getExpirationStock = (
 
     const handleSaveIngredient = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
+    setFormError(null);
 
     const quantity = Number(formData.quantity);
     const totalCost = Number(formData.totalCost);
@@ -329,10 +335,49 @@ const getExpirationStock = (
     if (
       !formData.name.trim() ||
       !formData.category ||
+      !Number.isFinite(quantity) ||
       quantity <= 0 ||
+      !Number.isFinite(totalCost) ||
       totalCost < 0 ||
+      !Number.isFinite(minStock) ||
       minStock < 0
     ) {
+      setFormError("Revisá los datos del ingrediente y de la compra.");
+      return;
+    }
+
+    // Nutrición obligatoria al crear (el backend la exige). Se validan los
+    // cuatro campos como texto para no confundir vacío con 0: `Number("")`
+    // devuelve 0 y guardaría ceros que el usuario nunca cargó.
+    const nutritionInputs = [
+      formData.kcalPer100g,
+      formData.proteinGPer100g,
+      formData.carbsGPer100g,
+      formData.fatGPer100g,
+    ];
+
+    if (nutritionInputs.some((value) => value.trim() === "")) {
+      setFormError(
+        "Completá los cuatro valores nutricionales por 100 g (pueden ser 0)."
+      );
+      return;
+    }
+
+    const nutrition = {
+      kcalPer100g: Number(formData.kcalPer100g),
+      proteinGPer100g: Number(formData.proteinGPer100g),
+      carbsGPer100g: Number(formData.carbsGPer100g),
+      fatGPer100g: Number(formData.fatGPer100g),
+    };
+
+    if (
+      Object.values(nutrition).some(
+        (value) => !Number.isFinite(value) || value < 0
+      )
+    ) {
+      setFormError(
+        "Los valores nutricionales deben ser números mayores o iguales a cero."
+      );
       return;
     }
 
@@ -352,6 +397,7 @@ const getExpirationStock = (
   purchaseDate: formData.purchaseDate,
   expirationDate: formData.expirationDate,
   minStock,
+  nutrition,
   gramsPerUnit:
     formData.unit === "unidades" && formData.gramsPerUnit !== ""
       ? Number(formData.gramsPerUnit)
@@ -381,7 +427,9 @@ const getExpirationStock = (
       setShowIngredientForm(false);
     } catch (error) {
       console.error("Error al guardar:", error);
-      alert(error instanceof Error ? error.message : "Ocurrió un error al guardar.");
+      setFormError(
+        error instanceof Error ? error.message : "Ocurrió un error al guardar."
+      );
     }
   };
 
@@ -1037,7 +1085,10 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                 <div className="inventory-actions">
   <button
     className="primary-button"
-    onClick={() => setShowIngredientForm(true)}
+    onClick={() => {
+      setFormError(null);
+      setShowIngredientForm(true);
+    }}
   >
     + Nuevo ingrediente
   </button>
@@ -1488,7 +1539,10 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                   <button
                     type="button"
                     className="modal-close"
-                    onClick={() => setShowIngredientForm(false)}
+                    onClick={() => {
+                      setFormError(null);
+                      setShowIngredientForm(false);
+                    }}
                   >
                     ×
                   </button>
@@ -1498,6 +1552,12 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                   className="ingredient-form"
                   onSubmit={handleSaveIngredient}
                 >
+                  {formError && (
+                    <div className="form-error-banner" role="alert">
+                      {formError}
+                    </div>
+                  )}
+
                   <h3>Datos del ingrediente</h3>
 
                   <label>Nombre del ingrediente</label>
@@ -1670,6 +1730,80 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                     </div>
                   </div>
 
+                  <div className="form-divider"></div>
+
+                  <h3>Nutrición por 100 g</h3>
+
+                  <div className="form-grid">
+                    <div>
+                      <label>Calorías (kcal)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={formData.kcalPer100g}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            kcalPer100g: e.target.value,
+                          })
+                        }
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label>Proteínas (g)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={formData.proteinGPer100g}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            proteinGPer100g: e.target.value,
+                          })
+                        }
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label>Carbohidratos (g)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={formData.carbsGPer100g}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            carbsGPer100g: e.target.value,
+                          })
+                        }
+                        required
+                      />
+                    </div>
+
+                    <div>
+                      <label>Grasas (g)</label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="any"
+                        value={formData.fatGPer100g}
+                        onChange={(e) =>
+                          setFormData({
+                            ...formData,
+                            fatGPer100g: e.target.value,
+                          })
+                        }
+                        required
+                      />
+                    </div>
+                  </div>
+
                   <div className="modal-actions">
                     <button
                       type="button"
@@ -1679,6 +1813,7 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                           ...emptyForm,
                           purchaseDate: todayInArgentina(),
                         });
+                        setFormError(null);
                         setShowIngredientForm(false);
                       }}
                     >
