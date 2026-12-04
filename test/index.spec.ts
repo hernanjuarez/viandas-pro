@@ -1574,6 +1574,279 @@ describe("API de ingredientes: edición (PUT, etapa E2)", () => {
   });
 });
 
+describe("API de ingredientes: reactivación (PUT, etapa E2)", () => {
+  it("reactiva un ingrediente inactivo con lotes y conserva el stock", async () => {
+    const ingredientId = await createIngredient();
+
+    const deactivated = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+    expect(deactivated.status).toBe(200);
+
+    const before = findIngredient(await listIngredientsE2(), ingredientId);
+    expect(before.active).toBe(false);
+
+    const response = await putIngredient(ingredientId, { active: true });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Ingrediente reactivado correctamente.",
+      id: ingredientId,
+      active: true,
+    });
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(true);
+    expect(after.lots).toEqual(before.lots);
+    expect(after.nutrition).toEqual(before.nutrition);
+    expect(after.name).toBe(before.name);
+    expect(after.unit).toBe(before.unit);
+  });
+
+  it("reactiva un ingrediente inactivo sin lotes asociado a una receta", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    const recipeResponse = await postJson("/api/recipes", {
+      name: "Guiso de lentejas",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+    expect(recipeResponse.status).toBe(201);
+
+    const deactivated = await api(`/api/ingredients/${ingredientId}`, {
+      method: "DELETE",
+    });
+    expect(deactivated.status).toBe(200);
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(false);
+
+    const response = await putIngredient(ingredientId, { active: true });
+
+    expect(response.status).toBe(200);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(true);
+    expect(after.lots).toEqual([]);
+  });
+
+  it("es idempotente: reactivar un ingrediente activo vuelve a responder 200", async () => {
+    const ingredientId = await createIngredient();
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const response = await putIngredient(ingredientId, { active: true });
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        message: "Ingrediente reactivado correctamente.",
+        id: ingredientId,
+        active: true,
+      });
+    }
+
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(true);
+  });
+
+  it("responde 404 al reactivar un ingrediente inexistente", async () => {
+    const response = await putIngredient(9999, { active: true });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+  });
+
+  it("rechaza un active que no sea booleano", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(ingredientId, { active: "true" });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "El estado del ingrediente no es válido.",
+    });
+  });
+
+  it("rechaza active:false porque la baja se hace con DELETE", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(ingredientId, { active: false });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "Para desactivar un ingrediente usá la opción de baja.",
+    });
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(true);
+  });
+
+  it("una edición completa sin active conserva el estado inactivo", async () => {
+    const ingredientId = await createIngredient();
+
+    await api(`/api/ingredients/${ingredientId}`, { method: "DELETE" });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "Pechuga editada" })
+    );
+
+    expect(response.status).toBe(200);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(false);
+    expect(after.name).toBe("Pechuga editada");
+  });
+
+  it("una edición completa con active:true reactiva y actualiza los datos", async () => {
+    const ingredientId = await createIngredient();
+
+    await api(`/api/ingredients/${ingredientId}`, { method: "DELETE" });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "Pechuga reactivada", active: true })
+    );
+
+    expect(response.status).toBe(200);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(true);
+    expect(after.name).toBe("Pechuga reactivada");
+  });
+
+  it("no reactiva si otra validación falla en el mismo PUT", async () => {
+    const ingredientId = await createIngredient();
+
+    await api(`/api/ingredients/${ingredientId}`, { method: "DELETE" });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ active: true, minStock: -1 })
+    );
+
+    expect(response.status).toBe(400);
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(false);
+  });
+
+  it("rechaza un body vacío como edición incompleta, no como reactivación", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putIngredient(ingredientId, {});
+
+    expect(response.status).toBe(400);
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(true);
+  });
+});
+
+describe("API de ingredientes: cambio de unidad con recetas (PUT, etapa E2)", () => {
+  it("rechaza cambiar la unidad si el ingrediente está asociado a una receta", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    const recipeResponse = await postJson("/api/recipes", {
+      name: "Guiso de lentejas",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+    expect(recipeResponse.status).toBe(201);
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "Lentejas", unit: "g", category: "Almacén" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "No se puede cambiar la unidad de un ingrediente que está asociado a recetas.",
+    });
+
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).unit
+    ).toBe("kg");
+  });
+
+  it("rechaza el cambio de unidad sin modificar otros campos enviados", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    await postJson("/api/recipes", {
+      name: "Guiso de lentejas",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({
+        name: "Lentejas editadas",
+        unit: "g",
+        category: "Almacén",
+        minStock: 9,
+      })
+    );
+
+    expect(response.status).toBe(409);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.unit).toBe("kg");
+    expect(after.name).toBe("Lentejas");
+    expect(after.category).toBe("Almacén");
+    expect(after.minStock).toBe(1);
+  });
+
+  it("permite guardar con la misma unidad aunque haya receta", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    await postJson("/api/recipes", {
+      name: "Guiso de lentejas",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ name: "Lentejas", unit: "kg", category: "Almacén" })
+    );
+
+    expect(response.status).toBe(200);
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).unit
+    ).toBe("kg");
+  });
+
+  it("si hay compras y recetas, prioriza el mensaje de compras", async () => {
+    const ingredientId = await createIngredient();
+
+    await postJson("/api/recipes", {
+      name: "Pollo al horno",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    const response = await putIngredient(
+      ingredientId,
+      editIngredientBody({ unit: "g" })
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "No se puede cambiar la unidad de un ingrediente que ya tiene compras registradas.",
+    });
+  });
+});
+
 describe("API de ingredientes: baja (DELETE, etapa E2)", () => {
   it("borra físicamente un ingrediente sin referencias y sin nutrición huérfana", async () => {
     const ingredientId = await insertIngredientDirect("Lentejas");

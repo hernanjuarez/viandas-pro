@@ -2,8 +2,13 @@ import { validateIngredientName } from "../shared/names";
 import { isValidNutrition, type NutritionPer100g } from "../shared/nutrition";
 import { isIngredientUnit } from "../shared/units";
 import {
+  DEACTIVATE_VIA_DELETE_MESSAGE,
   DUPLICATE_INGREDIENT_MESSAGE,
+  INVALID_ACTIVE_MESSAGE,
   NUTRITION_REQUIRED_MESSAGE,
+  REACTIVATED_MESSAGE,
+  UNIT_CHANGE_PURCHASES_MESSAGE,
+  UNIT_CHANGE_RECIPES_MESSAGE,
   isUniqueConstraintError,
 } from "./errors";
 import { json } from "./http";
@@ -20,13 +25,21 @@ export async function handleIngredient(
 
       if (request.method === "PUT") {
         try {
-          // 1. Existencia: se leen la unidad y la categoría actuales porque la
-          // unidad es inmutable cuando ya hay compras y la categoría se conserva
-          // si el cliente no la manda.
+          // 1. Existencia: se leen la unidad, la categoría y el estado actuales
+          // porque la unidad es inmutable cuando ya hay compras o recetas, la
+          // categoría se conserva si el cliente no la manda y el estado solo se
+          // reactiva explícitamente.
           const existing = await env.viandas_pro_db
-            .prepare("SELECT id, category, unit FROM ingredients WHERE id = ?")
+            .prepare(
+              "SELECT id, category, unit, active FROM ingredients WHERE id = ?"
+            )
             .bind(ingredientId)
-            .first<{ id: number; category: string; unit: string }>();
+            .first<{
+              id: number;
+              category: string;
+              unit: string;
+              active: number;
+            }>();
 
           if (!existing) {
             return json({ error: "El ingrediente no existe." }, 404);
@@ -40,7 +53,46 @@ export async function handleIngredient(
             gramsPerUnit?: number | string | null;
             gramsPerMl?: number | string | null;
             nutrition?: NutritionPer100g;
+            active?: boolean;
           }>();
+
+          // El estado solo se usa para reactivar. La baja sigue siendo DELETE:
+          // aceptar `active: false` acá duplicaría esa operación sin el conteo
+          // de historial que protege los datos.
+          if (data.active !== undefined) {
+            if (typeof data.active !== "boolean") {
+              return json({ error: INVALID_ACTIVE_MESSAGE }, 400);
+            }
+
+            if (data.active === false) {
+              return json({ error: DEACTIVATE_VIA_DELETE_MESSAGE }, 400);
+            }
+          }
+
+          // Reactivación mínima: `{ active: true }` sin el resto de los campos.
+          // Es idempotente y no toca nombre, unidad, stock, lotes ni nutrición.
+          const isReactivationOnly =
+            data.active === true &&
+            data.name === undefined &&
+            data.category === undefined &&
+            data.unit === undefined &&
+            data.minStock === undefined &&
+            data.gramsPerUnit === undefined &&
+            data.gramsPerMl === undefined &&
+            data.nutrition === undefined;
+
+          if (isReactivationOnly) {
+            await env.viandas_pro_db
+              .prepare("UPDATE ingredients SET active = 1 WHERE id = ?")
+              .bind(ingredientId)
+              .run();
+
+            return json({
+              message: REACTIVATED_MESSAGE,
+              id: ingredientId,
+              active: true,
+            });
+          }
 
           // 2. Nombre: mismo módulo compartido que el alta (trim, espacios
           // colapsados y clave normalizada para detectar duplicados).
@@ -62,8 +114,10 @@ export async function handleIngredient(
           }
 
           // 4. Unidad: mismo mensaje que el alta. Cambiarla dejaría las
-          // cantidades y los costos de los lotes en otra unidad, así que solo
-          // se permite mientras el ingrediente no tenga compras.
+          // cantidades de los lotes y de las recetas expresadas en otra unidad,
+          // así que solo se permite si el ingrediente no tiene compras ni
+          // recetas asociadas. Se cuentan todas las recetas, activas o no: la
+          // cantidad guardada ya está en la unidad vieja.
           if (!isIngredientUnit(data.unit)) {
             return json(
               {
@@ -75,21 +129,29 @@ export async function handleIngredient(
 
           const unit = data.unit;
 
-          const lotsCount = await env.viandas_pro_db
+          const references = await env.viandas_pro_db
             .prepare(
-              "SELECT COUNT(*) AS count FROM ingredient_lots WHERE ingredient_id = ?"
+              `SELECT
+                 (SELECT COUNT(*) FROM ingredient_lots WHERE ingredient_id = ?) AS lots,
+                 (SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ?) AS recipes`
             )
-            .bind(ingredientId)
-            .first<{ count: number }>();
+            .bind(ingredientId, ingredientId)
+            .first<{ lots: number; recipes: number }>();
 
-          if ((lotsCount?.count ?? 0) > 0 && unit !== existing.unit) {
-            return json(
-              {
-                error:
-                  "No se puede cambiar la unidad de un ingrediente que ya tiene compras registradas.",
-              },
-              409
-            );
+          if (unit !== existing.unit) {
+            if ((references?.lots ?? 0) > 0) {
+              return json(
+                { error: UNIT_CHANGE_PURCHASES_MESSAGE },
+                409
+              );
+            }
+
+            if ((references?.recipes ?? 0) > 0) {
+              return json(
+                { error: UNIT_CHANGE_RECIPES_MESSAGE },
+                409
+              );
+            }
           }
 
           // Categoría: obligatoria en la práctica (la columna es NOT NULL). Si
@@ -153,14 +215,18 @@ export async function handleIngredient(
 
           const nutrition = data.nutrition;
 
-          // 9. Escritura atómica de datos maestros + nutrición. No se tocan
-          // `active`, los lotes, el stock ni los costos.
+          // El estado solo cambia si el cliente pide reactivar; una edición
+          // completa sin `active` conserva el estado actual.
+          const nextActive = data.active === true ? 1 : existing.active;
+
+          // 9. Escritura atómica de datos maestros + nutrición + estado. No se
+          // tocan los lotes, el stock ni los costos.
           try {
             await env.viandas_pro_db.batch([
               env.viandas_pro_db
                 .prepare(
                   `UPDATE ingredients
-                   SET name = ?, name_key = ?, category = ?, unit = ?, min_stock = ?, grams_per_unit = ?, grams_per_ml = ?
+                   SET name = ?, name_key = ?, category = ?, unit = ?, min_stock = ?, grams_per_unit = ?, grams_per_ml = ?, active = ?
                    WHERE id = ?`
                 )
                 .bind(
@@ -171,6 +237,7 @@ export async function handleIngredient(
                   minStock,
                   gramsPerUnitResult.value,
                   gramsPerMlResult.value,
+                  nextActive,
                   ingredientId
                 ),
               env.viandas_pro_db
