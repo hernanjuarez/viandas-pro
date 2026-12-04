@@ -10,6 +10,18 @@ export const UNIT_CHANGE_RECIPES_MESSAGE =
 
 export const INVALID_ACTIVE_MESSAGE =
   "El estado del ingrediente no es válido.";
+
+/**
+ * N3: un ingrediente desactivado conserva su historial pero no se usa en
+ * operaciones nuevas. El nombre se incluye en recetas porque puede haber
+ * varios ingredientes en una misma receta.
+ */
+export const INACTIVE_INGREDIENT_PURCHASE_MESSAGE =
+  "El ingrediente está desactivado. Reactivalo antes de registrar una compra.";
+
+export function inactiveIngredientRecipeMessage(name: string): string {
+  return `El ingrediente ${name} está desactivado. Reactivalo antes de guardar la receta.`;
+}
 export const DEACTIVATE_VIA_DELETE_MESSAGE =
   "Para desactivar un ingrediente usá la opción de baja.";
 export const REACTIVATED_MESSAGE = "Ingrediente reactivado correctamente.";

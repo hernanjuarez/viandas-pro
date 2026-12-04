@@ -5,6 +5,7 @@ import { isIngredientUnit, roundQuantity } from "../shared/units";
 
 import {
   DUPLICATE_INGREDIENT_MESSAGE,
+  INACTIVE_INGREDIENT_PURCHASE_MESSAGE,
   NUTRITION_REQUIRED_MESSAGE,
   isUniqueConstraintError,
 } from "./errors";
@@ -92,13 +93,23 @@ export async function handleIngredients(
               return json({ error: "ID de ingrediente inválido." }, 400);
             }
 
+            // N3: la existencia se valida primero (mismo 404 que antes) y
+            // después el estado. Un ingrediente dado de baja conserva su
+            // historial, pero no admite compras nuevas hasta reactivarse.
             const existingIngredient = await env.viandas_pro_db
-              .prepare("SELECT id FROM ingredients WHERE id = ?")
+              .prepare("SELECT id, active FROM ingredients WHERE id = ?")
               .bind(ingredientId)
-              .first();
+              .first<{ id: number; active: number }>();
 
             if (!existingIngredient) {
               return json({ error: "El ingrediente no existe." }, 404);
+            }
+
+            if (existingIngredient.active !== 1) {
+              return json(
+                { error: INACTIVE_INGREDIENT_PURCHASE_MESSAGE },
+                409
+              );
             }
           } else {
             // Creación de un ingrediente nuevo

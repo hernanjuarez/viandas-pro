@@ -1,4 +1,5 @@
 import { roundQuantity } from "../shared/units";
+import { inactiveIngredientRecipeMessage } from "./errors";
 import { json } from "./http";
 import type { RecipeIngredientRow, RecipeRow } from "./types";
 
@@ -69,6 +70,15 @@ export async function handleRecipes(
         );
       }
 
+      // Primera pasada: datos, existencia y cantidades de TODOS los
+      // ingredientes. Así un dato inválido gana sobre el estado y el error es
+      // determinista aunque la receta mezcle activos e inactivos.
+      const ingredientRows: Array<{
+        id: number;
+        name: string;
+        active: number;
+      }> = [];
+
       for (const item of recipeIngredients) {
         if (
           !Number.isInteger(Number(item.ingredientId)) ||
@@ -83,9 +93,9 @@ export async function handleRecipes(
         }
 
         const ingredient = await env.viandas_pro_db
-          .prepare("SELECT id FROM ingredients WHERE id = ?")
+          .prepare("SELECT id, name, active FROM ingredients WHERE id = ?")
           .bind(Number(item.ingredientId))
-          .first();
+          .first<{ id: number; name: string; active: number }>();
 
         if (!ingredient) {
           return json(
@@ -104,6 +114,20 @@ export async function handleRecipes(
                 "Una de las cantidades es demasiado chica para la unidad del ingrediente. Revisala e intentá de nuevo.",
             },
             400
+          );
+        }
+
+        ingredientRows.push(ingredient);
+      }
+
+      // Segunda pasada: estado. Un ingrediente desactivado (N3) no puede
+      // entrar en una receta nueva; el GET y las recetas históricas no se
+      // tocan. La comprobación es previa a cualquier INSERT.
+      for (const ingredient of ingredientRows) {
+        if (ingredient.active !== 1) {
+          return json(
+            { error: inactiveIngredientRecipeMessage(ingredient.name) },
+            409
           );
         }
       }

@@ -696,7 +696,12 @@ function findIngredient(ingredients: IngredientApi[], id: number): IngredientApi
 }
 
 async function countRows(
-  table: "ingredients" | "ingredient_lots" | "ingredient_nutrition"
+  table:
+    | "ingredients"
+    | "ingredient_lots"
+    | "ingredient_nutrition"
+    | "recipes"
+    | "recipe_ingredients"
 ): Promise<number> {
   const row = await env.viandas_pro_db
     .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
@@ -1188,6 +1193,16 @@ async function putIngredient(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+}
+
+/**
+ * Baja lógica por API. Se usa con un ingrediente que ya tiene al menos un lote
+ * para que `DELETE` desactive en vez de borrar físicamente (N3).
+ */
+async function deactivateIngredient(id: number): Promise<void> {
+  const response = await api(`/api/ingredients/${id}`, { method: "DELETE" });
+
+  expect(response.status).toBe(200);
 }
 
 /** Inserta un ingrediente por SQL directo: sin lote y sin `name_key`. */
@@ -2169,6 +2184,272 @@ describe("API de compras (GET /api/purchases, etapa E2)", () => {
     expect(purchases[0].ingredientName).toBe("Pechuga de pollo");
     expect(purchases[0].remainingQuantity).toBe(10);
     expect(purchases[0].active).toBe(false);
+  });
+});
+
+describe("API de compras: ingredientes inactivos (N3)", () => {
+  const purchaseBody = (ingredientId: number) => ({
+    ingredientId,
+    quantity: 5,
+    totalCost: 45000,
+    supplier: "Otro proveedor",
+    purchaseDate: "2026-12-02",
+  });
+
+  it("P1: rechaza comprar un ingrediente inactivo y no crea el lote", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const before = findIngredient(await listIngredientsE2(), ingredientId);
+
+    const response = await postJson(
+      "/api/ingredients",
+      purchaseBody(ingredientId)
+    );
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "El ingrediente está desactivado. Reactivalo antes de registrar una compra.",
+    });
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.lots).toHaveLength(1);
+    expect(after.lots).toEqual(before.lots);
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+
+  it("P2: tras reactivar, la compra vuelve a funcionar", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const reactivated = await putIngredient(ingredientId, { active: true });
+    expect(reactivated.status).toBe(200);
+
+    const response = await postJson(
+      "/api/ingredients",
+      purchaseBody(ingredientId)
+    );
+
+    expect(response.status).toBe(201);
+
+    const after = findIngredient(await listIngredientsE2(), ingredientId);
+
+    expect(after.active).toBe(true);
+    expect(after.lots).toHaveLength(2);
+  });
+
+  it("P3: mantiene el 404 para un ingrediente inexistente", async () => {
+    const response = await postJson("/api/ingredients", purchaseBody(9999));
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+  });
+
+  it("P4: sigue registrando compras de ingredientes activos", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await postJson(
+      "/api/ingredients",
+      purchaseBody(ingredientId)
+    );
+
+    expect(response.status).toBe(201);
+    expect(await countRows("ingredient_lots")).toBe(2);
+  });
+
+  it("P5: un dato inválido gana sobre el estado inactivo", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const response = await postJson("/api/ingredients", {
+      ...purchaseBody(ingredientId),
+      quantity: 0,
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "Revisá los datos de la compra.",
+    });
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+
+  it("P6: la creación de un ingrediente nuevo no se ve afectada", async () => {
+    const response = await postJson("/api/ingredients", {
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 2,
+      unit: "kg",
+      totalCost: 3000,
+      purchaseDate: "2026-12-02",
+      minStock: 1,
+      nutrition: { ...FIXTURE_NUTRITION },
+      gramsPerMl: null,
+    });
+
+    expect(response.status).toBe(201);
+    expect(await countRows("ingredients")).toBe(1);
+    expect(await countRows("ingredient_lots")).toBe(1);
+  });
+});
+
+describe("API de recetas: ingredientes inactivos (N3)", () => {
+  it("R1: rechaza una receta con un ingrediente inactivo y no guarda nada", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const response = await postJson("/api/recipes", {
+      name: "Guiso de pollo",
+      portions: 4,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "El ingrediente Pechuga de pollo está desactivado. Reactivalo antes de guardar la receta.",
+    });
+
+    expect(await countRows("recipes")).toBe(0);
+    expect(await countRows("recipe_ingredients")).toBe(0);
+  });
+
+  it("R2: una receta mixta no guarda absolutamente nada", async () => {
+    const activeId = await createIngredient({ name: "Pollo" });
+    const inactiveId = await createIngredient({
+      name: "Lentejas",
+      category: "Almacén",
+    });
+    await deactivateIngredient(inactiveId);
+
+    const response = await postJson("/api/recipes", {
+      name: "Pollo con lentejas",
+      portions: 4,
+      ingredients: [
+        { ingredientId: activeId, quantity: 1 },
+        { ingredientId: inactiveId, quantity: 1 },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error:
+        "El ingrediente Lentejas está desactivado. Reactivalo antes de guardar la receta.",
+    });
+
+    expect(await countRows("recipes")).toBe(0);
+    expect(await countRows("recipe_ingredients")).toBe(0);
+  });
+
+  it("R3: sigue creando recetas con ingredientes activos", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await postJson("/api/recipes", {
+      name: "Pollo al horno",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(201);
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("R4: mantiene el 400 para un ingrediente inexistente", async () => {
+    const response = await postJson("/api/recipes", {
+      name: "Receta fantasma",
+      portions: 2,
+      ingredients: [{ ingredientId: 999, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "Uno de los ingredientes no existe.",
+    });
+  });
+
+  it("R5: una cantidad inválida gana sobre el estado inactivo", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const response = await postJson("/api/recipes", {
+      name: "Receta con cantidad invisible",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 0.0004 }],
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error:
+        "Una de las cantidades es demasiado chica para la unidad del ingrediente. Revisala e intentá de nuevo.",
+    });
+
+    expect(await countRows("recipes")).toBe(0);
+    expect(await countRows("recipe_ingredients")).toBe(0);
+  });
+
+  it("R6: tras reactivar, la receta vuelve a funcionar", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const reactivated = await putIngredient(ingredientId, { active: true });
+    expect(reactivated.status).toBe(200);
+
+    const response = await postJson("/api/recipes", {
+      name: "Pollo reactivado",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(201);
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("R7: las recetas históricas siguen visibles al desactivar el ingrediente", async () => {
+    const ingredientId = await createIngredient();
+
+    const created = await postJson("/api/recipes", {
+      name: "Pollo al horno",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+    expect(created.status).toBe(201);
+
+    await deactivateIngredient(ingredientId);
+
+    const listResponse = await api("/api/recipes");
+    expect(listResponse.status).toBe(200);
+
+    const recipes = (await listResponse.json()) as Array<{
+      name: string;
+      ingredients: Array<{ ingredientId: number; quantity: number }>;
+    }>;
+
+    expect(recipes).toHaveLength(1);
+    expect(recipes[0].name).toBe("Pollo al horno");
+    expect(recipes[0].ingredients).toEqual([{ ingredientId, quantity: 1 }]);
+  });
+
+  it("R8: rechaza el ingrediente inactivo aunque se repita en dos líneas", async () => {
+    const ingredientId = await createIngredient();
+    await deactivateIngredient(ingredientId);
+
+    const response = await postJson("/api/recipes", {
+      name: "Receta repetida",
+      portions: 2,
+      ingredients: [
+        { ingredientId, quantity: 1 },
+        { ingredientId, quantity: 2 },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await countRows("recipes")).toBe(0);
+    expect(await countRows("recipe_ingredients")).toBe(0);
   });
 });
 
