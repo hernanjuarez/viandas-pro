@@ -2,7 +2,7 @@
 
 Sistema de gestión para un emprendimiento de viandas: ingredientes, inventario, compras, recetas, producción, ventas y resultados del negocio.
 
-> Estado: **MVP 1.0 en desarrollo**. El alcance, las decisiones de producto y las reglas de negocio están documentados en [`AGENTS.md`](./AGENTS.md), que es la fuente de verdad del proyecto.
+> Estado: **MVP 1.0 en desarrollo (E3 cerrado en local)**. Ingredientes y recetas funcionan con validación manual aprobada; la base D1 local tiene migraciones `0001`–`0006` aplicadas y está vacía de datos comerciales. El alcance y las reglas están en [`AGENTS.md`](./AGENTS.md) (fuente de verdad).
 
 ## Tecnologías
 
@@ -77,8 +77,8 @@ npm run build
 
 Los tests levantan el Worker en Miniflare y aplican las migraciones reales (`migrations/*.sql`):
 
-- `test/index.spec.ts`: API de ingredientes y recetas.
-- `test/migrations.spec.ts`: esquema de `0004`, backfill, normalización de unidades y guardas.
+- `test/index.spec.ts`: API de ingredientes, compras y recetas (incluye E3).
+- `test/migrations.spec.ts`: esquema/migraciones, backfill, normalización de unidades y guardas.
 - `test/shared/*.spec.ts`: módulos compartidos de dinero, unidades, FIFO, costos y fechas.
 
 ## Despliegue
@@ -111,15 +111,15 @@ Antes de compartir la URL, tené en cuenta que **el MVP no tiene autenticación*
 
 | Módulo | Estado |
 |---|---|
-| Ingredientes e inventario | Base funcional (stock físico, disponible, vencido y valorizado) |
-| Compras y costos | Base funcional |
-| Recetas (alta, listado y costo por porción) | Parcial: falta detalle y edición |
+| Ingredientes e inventario | Funcional (alta/edición/baja lógica/reactivación, stock físico/disponible/vencido y valorizado) |
+| Compras y costos | Funcional (compra + historial; sin edición de compras) |
+| Recetas (alta, listado, detalle, edición, baja lógica y costo por porción) | Funcional (E3 cerrado; validación manual aprobada) |
 | Producción con descuento de stock | Pendiente |
 | Ventas individuales y packs personalizados | Pendiente |
 | Descartes y pérdidas | Pendiente |
 | Dashboard con ingresos, costos y ganancias | Parcial: indicadores de stock y recetas |
 
-El esquema del MVP ya está completo en local (migraciones `0001`–`0004`): producción, ventas, componentes y descartes se crean aunque sus pantallas todavía no existan.
+El esquema del MVP está aplicado en local (migraciones `0001`–`0006`): ingredientes/nutrición, recetas, producción, ventas, componentes y descartes existen aunque sus pantallas de negocio todavía no estén implementadas.
 
 El detalle de etapas, reglas de negocio y definición de terminado está en [`AGENTS.md`](./AGENTS.md).
 

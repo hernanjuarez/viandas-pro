@@ -1102,6 +1102,80 @@ a {
   background: #f5f7f5;
 }
 
+/* =================================
+   RECETAS: LISTADO Y DETALLE
+================================ */
+
+.table-note {
+  margin: 12px 0 0;
+  color: #849188;
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.recipe-cost-unavailable {
+  color: #b45309;
+  font-weight: 600;
+}
+
+.danger-button {
+  border-color: #f5c2be;
+  color: #9f3a34;
+}
+
+.danger-button:hover {
+  background: #fdebea;
+}
+
+.recipe-detail-modal .inventory-table {
+  min-width: 620px;
+}
+
+.recipe-detail-modal h3 {
+  margin: 22px 0 12px;
+  color: #34483b;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.recipe-detail-meta {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+  margin-bottom: 6px;
+}
+
+.recipe-detail-meta > div {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: #f8faf8;
+  border: 1px solid #e8ece9;
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+.recipe-detail-meta span {
+  color: #849188;
+  font-size: 11px;
+}
+
+.recipe-detail-meta strong {
+  color: #24382d;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.recipe-detail-modal .recipe-cost-summary {
+  margin-top: 20px;
+}
+
+@media (max-width: 600px) {
+  .recipe-detail-meta {
+    grid-template-columns: 1fr;
+  }
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: not-allowed;

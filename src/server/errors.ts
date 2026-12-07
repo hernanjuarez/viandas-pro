@@ -22,6 +22,15 @@ export const INACTIVE_INGREDIENT_PURCHASE_MESSAGE =
 export function inactiveIngredientRecipeMessage(name: string): string {
   return `El ingrediente ${name} está desactivado. Reactivalo antes de guardar la receta.`;
 }
+
+/**
+ * Una receta puede estar activa y, aun así, incluir un ingrediente que se dio
+ * de baja después. Producir con él descuadraría el stock, así que el alta de
+ * producción se rechaza sin escribir nada.
+ */
+export function inactiveIngredientProductionMessage(name: string): string {
+  return `El ingrediente ${name} está desactivado. Reactivalo antes de registrar la producción.`;
+}
 export const DEACTIVATE_VIA_DELETE_MESSAGE =
   "Para desactivar un ingrediente usá la opción de baja.";
 export const REACTIVATED_MESSAGE = "Ingrediente reactivado correctamente.";

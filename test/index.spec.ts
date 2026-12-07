@@ -2453,6 +2453,625 @@ describe("API de recetas: ingredientes inactivos (N3)", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// E3: cierre de recetas (listado con costos, detalle, edición y baja lógica)
+// ---------------------------------------------------------------------------
+
+const RECIPE_DUPLICATE_NAME_ERROR = "Ya existe una receta con ese nombre.";
+
+type RecipeListItemApi = {
+  id: number;
+  name: string;
+  description: string;
+  portions: number;
+  active: boolean;
+  defaultShelfLifeDays: number;
+  ingredients: Array<{ ingredientId: number; quantity: number }>;
+  totalCost: number;
+  costPerPortion: number;
+  costCalculable: boolean;
+};
+
+type RecipeDetailIngredientApi = {
+  ingredientId: number;
+  ingredientName: string;
+  unit: string;
+  quantity: number;
+  averageUnitCost: number;
+  cost: number;
+};
+
+type RecipeDetailApi = Omit<RecipeListItemApi, "ingredients"> & {
+  ingredients: RecipeDetailIngredientApi[];
+};
+
+async function listRecipes(): Promise<RecipeListItemApi[]> {
+  const response = await api("/api/recipes");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as RecipeListItemApi[];
+}
+
+async function getRecipeDetail(id: number): Promise<RecipeDetailApi> {
+  const response = await api(`/api/recipes/${id}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as RecipeDetailApi;
+}
+
+async function putRecipe(
+  id: number | string,
+  body: unknown
+): Promise<Response> {
+  return api(`/api/recipes/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Alta por API de una receta válida; exige 201 y devuelve el id. */
+async function createRecipe(
+  name: string,
+  portions: number,
+  ingredients: Array<{ ingredientId: number; quantity: number }>,
+  description?: string
+): Promise<number> {
+  const response = await postJson("/api/recipes", {
+    name,
+    portions,
+    ingredients,
+    ...(description === undefined ? {} : { description }),
+  });
+
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { id: number };
+  return body.id;
+}
+
+/**
+ * Inserta una receta directo en la base para poder fijar valores que la API no
+ * expone en el alta (vida útil distinta de 5 y estado inactivo) y comprobar que
+ * la edición los conserva.
+ */
+async function insertRecipeDirect(
+  name: string,
+  portions: number,
+  defaultShelfLifeDays: number,
+  active: number
+): Promise<number> {
+  const inserted = await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO recipes (name, portions, default_shelf_life_days, active)
+       VALUES (?, ?, ?, ?)`
+    )
+    .bind(name, portions, defaultShelfLifeDays, active)
+    .run();
+
+  return Number(inserted.meta.last_row_id);
+}
+
+describe("API de recetas: listado con costos (etapa E3)", () => {
+  it("devuelve los campos nuevos y el costo total y por porción", async () => {
+    // 10 kg a 80000 -> 8000 $/kg; 5 kg a 50000 -> 10000 $/kg.
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    await createRecipe("Pollo con arroz", 4, [
+      { ingredientId: chickenId, quantity: 2 },
+      { ingredientId: riceId, quantity: 1 },
+    ]);
+
+    const recipes = await listRecipes();
+
+    expect(recipes).toHaveLength(1);
+    const recipe = recipes[0];
+
+    expect(recipe.name).toBe("Pollo con arroz");
+    expect(recipe.description).toBe("");
+    expect(recipe.portions).toBe(4);
+    expect(recipe.active).toBe(true);
+    expect(recipe.defaultShelfLifeDays).toBe(5);
+    expect(recipe.ingredients).toHaveLength(2);
+    expect(recipe.ingredients).toEqual(
+      expect.arrayContaining([
+        { ingredientId: chickenId, quantity: 2 },
+        { ingredientId: riceId, quantity: 1 },
+      ])
+    );
+
+    // 2 kg * 8000 + 1 kg * 10000 = 26000; / 4 porciones = 6500.
+    expect(recipe.totalCost).toBe(26000);
+    expect(recipe.costPerPortion).toBe(6500);
+    expect(recipe.costCalculable).toBe(true);
+  });
+
+  it("pondera todos los lotes con stock, incluso un lote vencido", async () => {
+    const ingredientId = await createIngredient();
+
+    // Segundo lote vencido (2020) con 10 kg a 4000 $/kg. §4.2: sigue siendo
+    // stock físico, así que entra en el promedio ponderado.
+    await addPurchase(ingredientId, {
+      quantity: 10,
+      totalCost: 40000,
+      purchaseDate: "2026-12-02",
+      expirationDate: "2020-01-01",
+    });
+
+    await createRecipe("Receta promedio", 2, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const recipe = (await listRecipes())[0];
+
+    // Promedio (10 * 8000 + 10 * 4000) / 20 = 6000; 2 kg = 12000; / 2 = 6000.
+    expect(recipe.totalCost).toBe(12000);
+    expect(recipe.costPerPortion).toBe(6000);
+    expect(recipe.costCalculable).toBe(true);
+  });
+
+  it("no es calculable y devuelve 0 cuando el ingrediente no tiene compras", async () => {
+    const ingredientId = await insertIngredientDirect("Lentejas");
+
+    await createRecipe("Guiso sin stock", 4, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const recipe = (await listRecipes())[0];
+
+    // Promedio 0 porque no hay lotes: el costo queda en 0 y se avisa que no es
+    // calculable en vez de mostrar un costo falso.
+    expect(recipe.totalCost).toBe(0);
+    expect(recipe.costPerPortion).toBe(0);
+    expect(recipe.costCalculable).toBe(false);
+  });
+
+  it("incluye las recetas inactivas en el listado", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const deleted = await api(`/api/recipes/${recipeId}`, {
+      method: "DELETE",
+    });
+    expect(deleted.status).toBe(200);
+
+    const recipes = await listRecipes();
+
+    expect(recipes).toHaveLength(1);
+    expect(recipes[0].id).toBe(recipeId);
+    expect(recipes[0].active).toBe(false);
+  });
+});
+
+describe("API de recetas: detalle (GET, etapa E3)", () => {
+  it("devuelve el detalle con nombres, unidades y costo por ingrediente", async () => {
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    const recipeId = await createRecipe(
+      "Pollo con arroz",
+      4,
+      [
+        { ingredientId: chickenId, quantity: 2 },
+        { ingredientId: riceId, quantity: 1 },
+      ],
+      "Clásica"
+    );
+
+    const detail = await getRecipeDetail(recipeId);
+
+    expect(detail).toMatchObject({
+      id: recipeId,
+      name: "Pollo con arroz",
+      description: "Clásica",
+      portions: 4,
+      active: true,
+      defaultShelfLifeDays: 5,
+      totalCost: 26000,
+      costPerPortion: 6500,
+      costCalculable: true,
+    });
+
+    expect(detail.ingredients).toHaveLength(2);
+
+    const chicken = detail.ingredients.find(
+      (item) => item.ingredientId === chickenId
+    );
+    const rice = detail.ingredients.find(
+      (item) => item.ingredientId === riceId
+    );
+
+    expect(chicken).toEqual({
+      ingredientId: chickenId,
+      ingredientName: "Pechuga de pollo",
+      unit: "kg",
+      quantity: 2,
+      averageUnitCost: 8000,
+      cost: 16000,
+    });
+
+    expect(rice).toEqual({
+      ingredientId: riceId,
+      ingredientName: "Arroz",
+      unit: "kg",
+      quantity: 1,
+      averageUnitCost: 10000,
+      cost: 10000,
+    });
+  });
+
+  it("responde 404 si no existe, 400 con id 0 y 404 con id no numérico", async () => {
+    const missing = await api("/api/recipes/9999");
+
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "La receta no existe." });
+
+    const zero = await api("/api/recipes/0");
+
+    expect(zero.status).toBe(400);
+    expect(await zero.json()).toEqual({ error: "ID de receta inválido." });
+
+    const notANumber = await api("/api/recipes/abc");
+
+    expect(notANumber.status).toBe(404);
+    expect(await notANumber.json()).toEqual({ error: "Ruta no encontrada." });
+  });
+});
+
+describe("API de recetas: alta (POST, etapa E3)", () => {
+  it("rechaza un nombre duplicado aunque cambien espacios y mayúsculas", async () => {
+    const ingredientId = await createIngredient();
+
+    await createRecipe("Pollo con arroz", 4, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const duplicate = await postJson("/api/recipes", {
+      name: "  POLLO CON ARROZ  ",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({
+      error: RECIPE_DUPLICATE_NAME_ERROR,
+    });
+    expect(await countRows("recipes")).toBe(1);
+  });
+
+  it("reserva el nombre de una receta dada de baja", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo con arroz", 4, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+
+    const duplicate = await postJson("/api/recipes", {
+      name: "Pollo con arroz",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({
+      error: RECIPE_DUPLICATE_NAME_ERROR,
+    });
+    expect(await countRows("recipes")).toBe(1);
+  });
+
+  it("rechaza el mismo ingrediente repetido y no guarda nada", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await postJson("/api/recipes", {
+      name: "Receta repetida",
+      portions: 2,
+      ingredients: [
+        { ingredientId, quantity: 1 },
+        { ingredientId, quantity: 2 },
+      ],
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "No se puede repetir el mismo ingrediente en una misma receta.",
+    });
+    expect(await countRows("recipes")).toBe(0);
+    expect(await countRows("recipe_ingredients")).toBe(0);
+  });
+
+  it("guarda la cabecera y todas las líneas en una sola operación", async () => {
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    const recipeId = await createRecipe("Pollo con arroz", 4, [
+      { ingredientId: chickenId, quantity: 2 },
+      { ingredientId: riceId, quantity: 1 },
+    ]);
+
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(2);
+
+    const detail = await getRecipeDetail(recipeId);
+    expect(detail.ingredients).toHaveLength(2);
+  });
+});
+
+describe("API de recetas: edición (PUT, etapa E3)", () => {
+  it("actualiza cabecera e ingredientes y no deja líneas viejas", async () => {
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    const recipeId = await createRecipe(
+      "Pollo con arroz",
+      4,
+      [
+        { ingredientId: chickenId, quantity: 2 },
+        { ingredientId: riceId, quantity: 1 },
+      ],
+      "Original"
+    );
+
+    const response = await putRecipe(recipeId, {
+      name: "Arroz con pollo",
+      description: "Actualizada",
+      portions: 8,
+      ingredients: [{ ingredientId: riceId, quantity: 3 }],
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Receta actualizada correctamente.",
+      id: recipeId,
+    });
+
+    const detail = await getRecipeDetail(recipeId);
+
+    expect(detail.name).toBe("Arroz con pollo");
+    expect(detail.description).toBe("Actualizada");
+    expect(detail.portions).toBe(8);
+    expect(detail.active).toBe(true);
+    expect(detail.defaultShelfLifeDays).toBe(5);
+    expect(detail.ingredients).toEqual([
+      {
+        ingredientId: riceId,
+        ingredientName: "Arroz",
+        unit: "kg",
+        quantity: 3,
+        averageUnitCost: 10000,
+        cost: 30000,
+      },
+    ]);
+    expect(detail.totalCost).toBe(30000);
+    expect(detail.costPerPortion).toBe(3750);
+
+    // El reemplazo es completo: la línea de pollo ya no existe.
+    const rows = await env.viandas_pro_db
+      .prepare(
+        "SELECT ingredient_id FROM recipe_ingredients WHERE recipe_id = ?"
+      )
+      .bind(recipeId)
+      .all<{ ingredient_id: number }>();
+
+    expect(rows.results.map((row) => row.ingredient_id)).toEqual([riceId]);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("conserva el estado inactivo y la vida útil al editar", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await insertRecipeDirect("Receta vieja", 4, 7, 0);
+
+    const response = await putRecipe(recipeId, {
+      name: "Receta vieja editada",
+      portions: 6,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(200);
+
+    const detail = await getRecipeDetail(recipeId);
+
+    // Una edición completa no revive la receta ni pisa la vida útil.
+    expect(detail.active).toBe(false);
+    expect(detail.defaultShelfLifeDays).toBe(7);
+    expect(detail.name).toBe("Receta vieja editada");
+    expect(detail.totalCost).toBe(8000);
+  });
+
+  it("rechaza el nombre de otra receta y acepta el propio", async () => {
+    const ingredientId = await createIngredient();
+    const firstId = await createRecipe("Pollo", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+    const secondId = await createRecipe("Arroz", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const duplicate = await putRecipe(secondId, {
+      name: "Pollo",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({
+      error: RECIPE_DUPLICATE_NAME_ERROR,
+    });
+    expect((await getRecipeDetail(secondId)).name).toBe("Arroz");
+
+    const ownName = await putRecipe(firstId, {
+      name: "  POLLO  ",
+      portions: 3,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(ownName.status).toBe(200);
+    expect((await getRecipeDetail(firstId)).name).toBe("POLLO");
+  });
+
+  it("aplica las mismas validaciones de ingredientes y cantidades", async () => {
+    const chickenId = await createIngredient();
+    const recipeId = await createRecipe("Receta editable", 2, [
+      { ingredientId: chickenId, quantity: 1 },
+    ]);
+
+    const duplicate = await putRecipe(recipeId, {
+      name: "Receta editable",
+      portions: 2,
+      ingredients: [
+        { ingredientId: chickenId, quantity: 1 },
+        { ingredientId: chickenId, quantity: 2 },
+      ],
+    });
+    expect(duplicate.status).toBe(400);
+    expect(await duplicate.json()).toEqual({
+      error: "No se puede repetir el mismo ingrediente en una misma receta.",
+    });
+
+    const inactiveId = await createIngredient({
+      name: "Lentejas",
+      category: "Almacén",
+    });
+    await deactivateIngredient(inactiveId);
+
+    const inactive = await putRecipe(recipeId, {
+      name: "Receta editable",
+      portions: 2,
+      ingredients: [{ ingredientId: inactiveId, quantity: 1 }],
+    });
+    expect(inactive.status).toBe(409);
+    expect(await inactive.json()).toEqual({
+      error:
+        "El ingrediente Lentejas está desactivado. Reactivalo antes de guardar la receta.",
+    });
+
+    const tooSmall = await putRecipe(recipeId, {
+      name: "Receta editable",
+      portions: 2,
+      ingredients: [{ ingredientId: chickenId, quantity: 0.0004 }],
+    });
+    expect(tooSmall.status).toBe(400);
+    expect(await tooSmall.json()).toEqual({
+      error:
+        "Una de las cantidades es demasiado chica para la unidad del ingrediente. Revisala e intentá de nuevo.",
+    });
+
+    const missing = await putRecipe(recipeId, {
+      name: "Receta editable",
+      portions: 2,
+      ingredients: [{ ingredientId: 9999, quantity: 1 }],
+    });
+    expect(missing.status).toBe(400);
+    expect(await missing.json()).toEqual({
+      error: "Uno de los ingredientes no existe.",
+    });
+
+    // Ninguna validación fallida tocó la receta original.
+    const detail = await getRecipeDetail(recipeId);
+    expect(detail.ingredients).toEqual([
+      {
+        ingredientId: chickenId,
+        ingredientName: "Pechuga de pollo",
+        unit: "kg",
+        quantity: 1,
+        averageUnitCost: 8000,
+        cost: 8000,
+      },
+    ]);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("responde 404 al editar una receta inexistente", async () => {
+    const ingredientId = await createIngredient();
+
+    const response = await putRecipe(9999, {
+      name: "Receta fantasma",
+      portions: 2,
+      ingredients: [{ ingredientId, quantity: 1 }],
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "La receta no existe.",
+    });
+  });
+});
+
+describe("API de recetas: baja lógica (DELETE, etapa E3)", () => {
+  it("desactiva sin borrar y es idempotente", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const first = await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({
+      message: "Receta desactivada correctamente.",
+      id: recipeId,
+      active: false,
+    });
+
+    // Nunca borrado físico: cabecera y líneas siguen en la base.
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+
+    const detail = await getRecipeDetail(recipeId);
+    expect(detail.active).toBe(false);
+    expect(detail.ingredients).toHaveLength(1);
+
+    const second = await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({
+      message: "Receta desactivada correctamente.",
+      id: recipeId,
+      active: false,
+    });
+    expect((await getRecipeDetail(recipeId)).active).toBe(false);
+    expect(await countRows("recipes")).toBe(1);
+  });
+
+  it("responde 404 si no existe y 400 con id 0", async () => {
+    const missing = await api("/api/recipes/9999", { method: "DELETE" });
+
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "La receta no existe." });
+
+    const zero = await api("/api/recipes/0", { method: "DELETE" });
+
+    expect(zero.status).toBe(400);
+    expect(await zero.json()).toEqual({ error: "ID de receta inválido." });
+  });
+});
+
 describe("Rutas y métodos (caracterización previa al refactor)", () => {
   it("responde OPTIONS con los métodos CORS permitidos", async () => {
     const response = await api("/api/ingredients", { method: "OPTIONS" });
@@ -2517,5 +3136,1206 @@ describe("Rutas y métodos (caracterización previa al refactor)", () => {
 
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: "Ruta no encontrada." });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E4.2: alta de producción (POST /api/productions), FIFO, atomicidad y fechas
+// ---------------------------------------------------------------------------
+
+/**
+ * Mensajes del contrato de E4.2. Se repiten textualmente a propósito: si el
+ * backend los cambia sin actualizar el contrato, la prueba tiene que fallar.
+ */
+const PRODUCTION_SUCCESS_MESSAGE = "Producción registrada correctamente.";
+const INSUFFICIENT_STOCK_ERROR =
+  "No hay stock suficiente para registrar la producción.";
+const STOCK_CHANGED_ERROR =
+  "El stock cambió mientras se registraba la producción. Revisá el stock e intentá de nuevo.";
+const INVALID_PRODUCTION_DATA_ERROR = "Revisá los datos de la producción.";
+const INVALID_RECIPE_ID_ERROR = "ID de receta inválido.";
+const INVALID_PRODUCTION_PORTIONS_ERROR =
+  "La cantidad de viandas tiene que ser un número entero mayor a cero.";
+const INVALID_PRODUCTION_DATE_ERROR =
+  "La fecha y hora de producción no es válida. Usá una fecha con hora.";
+const INVALID_SHELF_LIFE_ERROR =
+  "La vida útil tiene que ser un número entero de días mayor a cero.";
+const MISSING_RECIPE_ERROR = "La receta no existe.";
+const INACTIVE_RECIPE_PRODUCTION_ERROR =
+  "La receta está desactivada. Reactivala antes de registrar una producción.";
+const INVALID_RECIPE_PORTIONS_ERROR =
+  "La receta no tiene una cantidad de porciones válida. Editala antes de producir.";
+const EMPTY_RECIPE_PRODUCTION_ERROR =
+  "La receta no tiene ingredientes. Editala antes de producir.";
+const INVALID_RECIPE_QUANTITIES_ERROR =
+  "La receta tiene cantidades de ingredientes inválidas. Editala antes de producir.";
+
+/** Claves del objeto `production` en orden alfabético, para fijar el contrato. */
+const PRODUCTION_RESPONSE_KEYS = [
+  "costPerPortion",
+  "expirationDate",
+  "id",
+  "notes",
+  "portions",
+  "producedAt",
+  "recipeId",
+  "recipeName",
+  "remainingPortions",
+  "totalCost",
+];
+
+type ProductionApi = {
+  message: string;
+  production: {
+    id: number;
+    recipeId: number;
+    recipeName: string;
+    portions: number;
+    remainingPortions: number;
+    producedAt: string;
+    expirationDate: string;
+    totalCost: number;
+    costPerPortion: number;
+    notes: string | null;
+  };
+};
+
+type ProductionListApi = {
+  id: number;
+  recipeId: number;
+  recipeName: string;
+  portions: number;
+  remainingPortions: number;
+  producedAt: string;
+  expirationDate: string;
+  totalCost: number;
+  costPerPortion: number;
+  notes: string | null;
+};
+
+type ViandaApi = {
+  id: number;
+  recipeId: number;
+  recipeName: string;
+  remainingPortions: number;
+  producedAt: string;
+  expirationDate: string;
+  costPerPortion: number;
+};
+
+type ProductionDbRow = {
+  id: number;
+  recipe_id: number;
+  portions: number;
+  remaining_portions: number;
+  produced_at: string;
+  expiration_date: string;
+  total_cost: number;
+  cost_per_portion: number;
+  notes: string | null;
+};
+
+type ProductionItemDbRow = {
+  ingredient_id: number;
+  lot_id: number;
+  quantity: number;
+  unit_cost: number;
+  total_cost: number;
+};
+
+type LotStockDbRow = {
+  id: number;
+  remaining_quantity: number;
+  unit_cost: number;
+};
+
+async function postProduction(body: unknown): Promise<Response> {
+  return postJson("/api/productions", body);
+}
+
+/** Alta por API que debe responder 201; devuelve el cuerpo ya tipado. */
+async function produce(body: Record<string, unknown>): Promise<ProductionApi> {
+  const response = await postProduction(body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as ProductionApi;
+}
+
+/** Alta que debe fallar con un estado y un mensaje exactos. */
+async function expectProductionError(
+  body: unknown,
+  status: number,
+  error: string
+): Promise<void> {
+  const response = await postProduction(body);
+
+  expect(response.status).toBe(status);
+  // `toEqual` sobre el cuerpo completo también detecta detalles/SQL filtrados.
+  expect(await response.json()).toEqual({ error });
+}
+
+async function productionRow(id: number): Promise<ProductionDbRow | null> {
+  return env.viandas_pro_db
+    .prepare("SELECT * FROM productions WHERE id = ?")
+    .bind(id)
+    .first<ProductionDbRow>();
+}
+
+async function itemsOfProduction(
+  productionId: number
+): Promise<ProductionItemDbRow[]> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      `SELECT ingredient_id, lot_id, quantity, unit_cost, total_cost
+         FROM production_items
+        WHERE production_id = ?
+        ORDER BY id ASC`
+    )
+    .bind(productionId)
+    .all<ProductionItemDbRow>();
+
+  return results;
+}
+
+/** Lotes de un ingrediente en orden FIFO (`purchase_date ASC, id ASC`). */
+async function lotsInFifoOrder(ingredientId: number): Promise<LotStockDbRow[]> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      `SELECT id, remaining_quantity, unit_cost
+         FROM ingredient_lots
+        WHERE ingredient_id = ?
+        ORDER BY purchase_date ASC, id ASC`
+    )
+    .bind(ingredientId)
+    .all<LotStockDbRow>();
+
+  return results;
+}
+
+async function countInTable(table: string): Promise<number> {
+  const row = await env.viandas_pro_db
+    .prepare(`SELECT COUNT(*) AS count FROM ${table}`)
+    .first<{ count: number }>();
+
+  return row?.count ?? -1;
+}
+
+/**
+ * Un alta rechazada no deja cabecera, items ni descuentos parciales. Se
+ * comparan los `remaining_quantity` en orden FIFO para probar que ningún lote
+ * cambió.
+ */
+async function expectProductionNotWritten(
+  ingredientId: number,
+  remaining: number[]
+): Promise<void> {
+  expect(await countInTable("productions")).toBe(0);
+  expect(await countInTable("production_items")).toBe(0);
+
+  const lots = await lotsInFifoOrder(ingredientId);
+  expect(lots.map((lot) => lot.remaining_quantity)).toEqual(remaining);
+}
+
+/**
+ * Inserta una receta por SQL directo con líneas arbitrarias (permite duplicar
+ * un ingrediente o dejar cantidades inválidas, cosas que el alta por API
+ * rechaza). Devuelve el id de la receta.
+ */
+async function insertRecipeWithLines(
+  name: string,
+  portions: number,
+  lines: Array<{ ingredientId: number; quantity: number }>,
+  defaultShelfLifeDays = 5,
+  active = 1
+): Promise<number> {
+  const recipeId = await insertRecipeDirect(
+    name,
+    portions,
+    defaultShelfLifeDays,
+    active
+  );
+
+  for (const line of lines) {
+    await env.viandas_pro_db
+      .prepare(
+        `INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity)
+         VALUES (?, ?, ?)`
+      )
+      .bind(recipeId, line.ingredientId, line.quantity)
+      .run();
+  }
+
+  return recipeId;
+}
+
+async function listProductions(): Promise<ProductionListApi[]> {
+  const response = await api("/api/productions");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as ProductionListApi[];
+}
+
+async function listViandas(): Promise<ViandaApi[]> {
+  const response = await api("/api/viandas");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as ViandaApi[];
+}
+
+/**
+ * Escenario mínimo: un ingrediente con un único lote vigente de 5 kg a
+ * 2000 $/kg y una receta de 1 porción que consume 1 kg.
+ */
+async function createSingleLotScenario(
+  name = "Guiso de lentejas"
+): Promise<{ ingredientId: number; recipeId: number }> {
+  const ingredientId = await createIngredient({
+    name,
+    quantity: 5,
+    totalCost: 10000,
+    purchaseDate: "2026-11-01",
+    expirationDate: "2099-12-31",
+  });
+
+  const recipeId = await createRecipe(name, 1, [{ ingredientId, quantity: 1 }]);
+
+  return { ingredientId, recipeId };
+}
+
+describe("API de producción: alta con consumo FIFO (etapa E4.2)", () => {
+  it("consume primero el lote más antiguo, toma parte del segundo y guarda el costo real", async () => {
+    // Lote 1: 1 kg a 10000 $/kg (más viejo). Lote 2: 5 kg a 9000 $/kg.
+    const ingredientId = await createIngredient({
+      name: "Pollo FIFO",
+      quantity: 1,
+      totalCost: 10000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    await addPurchase(ingredientId, {
+      quantity: 5,
+      totalCost: 45000,
+      purchaseDate: "2026-11-05",
+      expirationDate: "2099-12-31",
+    });
+
+    // La receta rinde 2 porciones y usa 3 kg: producir 2 porciones pide 3 kg.
+    const recipeId = await createRecipe("Pollo FIFO", 2, [
+      { ingredientId, quantity: 3 },
+    ]);
+
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(created.message).toBe(PRODUCTION_SUCCESS_MESSAGE);
+    expect(Object.keys(created.production).sort()).toEqual(
+      PRODUCTION_RESPONSE_KEYS
+    );
+    expect(created.production.recipeId).toBe(recipeId);
+    expect(created.production.recipeName).toBe("Pollo FIFO");
+    expect(created.production.portions).toBe(2);
+    expect(created.production.remainingPortions).toBe(2);
+    expect(created.production.producedAt).toBe("2026-12-01T12:00:00.000Z");
+    // 1/12 (hora argentina) + 5 días de vida útil por defecto.
+    expect(created.production.expirationDate).toBe("2026-12-06");
+    // 1 kg * 10000 + 2 kg * 9000 = 28000; / 2 porciones = 14000.
+    expect(created.production.totalCost).toBe(28000);
+    expect(created.production.costPerPortion).toBe(14000);
+    expect(created.production.notes).toBeNull();
+
+    const lots = await lotsInFifoOrder(ingredientId);
+    expect(lots).toHaveLength(2);
+    const [oldestLot, newestLot] = lots;
+    expect(oldestLot.remaining_quantity).toBe(0);
+    expect(newestLot.remaining_quantity).toBe(3);
+
+    const items = await itemsOfProduction(created.production.id);
+    expect(items).toEqual([
+      {
+        ingredient_id: ingredientId,
+        lot_id: oldestLot.id,
+        quantity: 1,
+        unit_cost: 10000,
+        total_cost: 10000,
+      },
+      {
+        ingredient_id: ingredientId,
+        lot_id: newestLot.id,
+        quantity: 2,
+        unit_cost: 9000,
+        total_cost: 18000,
+      },
+    ]);
+
+    const row = await productionRow(created.production.id);
+    expect(row).toMatchObject({
+      recipe_id: recipeId,
+      portions: 2,
+      remaining_portions: 2,
+      produced_at: "2026-12-01T12:00:00.000Z",
+      expiration_date: "2026-12-06",
+      total_cost: 28000,
+      cost_per_portion: 14000,
+      notes: null,
+    });
+  });
+
+  it("costea cada lote con su propio unit_cost en una producción de dos ingredientes", async () => {
+    const chickenId = await createIngredient({
+      name: "Pollo con arroz",
+      quantity: 1,
+      totalCost: 10000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    await addPurchase(chickenId, {
+      quantity: 5,
+      totalCost: 45000,
+      purchaseDate: "2026-11-05",
+      expirationDate: "2099-12-31",
+    });
+
+    const riceId = await createIngredient({
+      name: "Arroz",
+      quantity: 2,
+      totalCost: 5000,
+      purchaseDate: "2026-11-02",
+      expirationDate: "2099-12-31",
+    });
+
+    const recipeId = await createRecipe("Pollo con arroz", 2, [
+      { ingredientId: chickenId, quantity: 3 },
+      { ingredientId: riceId, quantity: 1 },
+    ]);
+
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    const chickenLots = await lotsInFifoOrder(chickenId);
+    const riceLots = await lotsInFifoOrder(riceId);
+
+    // 1 kg * 10000 + 2 kg * 9000 + 1 kg * 2500 = 30500; / 2 = 15250.
+    expect(created.production.totalCost).toBe(30500);
+    expect(created.production.costPerPortion).toBe(15250);
+
+    const items = await itemsOfProduction(created.production.id);
+    expect(items).toEqual([
+      {
+        ingredient_id: chickenId,
+        lot_id: chickenLots[0].id,
+        quantity: 1,
+        unit_cost: 10000,
+        total_cost: 10000,
+      },
+      {
+        ingredient_id: chickenId,
+        lot_id: chickenLots[1].id,
+        quantity: 2,
+        unit_cost: 9000,
+        total_cost: 18000,
+      },
+      {
+        ingredient_id: riceId,
+        lot_id: riceLots[0].id,
+        quantity: 1,
+        unit_cost: 2500,
+        total_cost: 2500,
+      },
+    ]);
+
+    expect(chickenLots.map((lot) => lot.remaining_quantity)).toEqual([0, 3]);
+    expect(riceLots.map((lot) => lot.remaining_quantity)).toEqual([1]);
+  });
+
+  it("no usa un lote que una producción anterior dejó en cero", async () => {
+    // Lote viejo de 1 kg a 1000 $/kg y lote nuevo de 2 kg a 2000 $/kg.
+    const ingredientId = await createIngredient({
+      name: "Harina",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    await addPurchase(ingredientId, {
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-02",
+      expirationDate: "2099-12-31",
+    });
+
+    // La receta rinde 2 porciones con 2 kg: 1 kg por porción.
+    const recipeId = await createRecipe("Tarta de harina", 2, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const first = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(first.production.totalCost).toBe(1000);
+
+    const lotsAfterFirst = await lotsInFifoOrder(ingredientId);
+    expect(lotsAfterFirst.map((lot) => lot.remaining_quantity)).toEqual([0, 2]);
+
+    const second = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-02T12:00:00.000Z",
+    });
+
+    // El lote en 0 ya no está entre los candidatos: todo sale del segundo lote.
+    expect(second.production.totalCost).toBe(4000);
+    expect(second.production.costPerPortion).toBe(2000);
+
+    const items = await itemsOfProduction(second.production.id);
+    expect(items).toEqual([
+      {
+        ingredient_id: ingredientId,
+        lot_id: lotsAfterFirst[1].id,
+        quantity: 2,
+        unit_cost: 2000,
+        total_cost: 4000,
+      },
+    ]);
+
+    expect(
+      (await lotsInFifoOrder(ingredientId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([0, 0]);
+  });
+
+  it("excluye los lotes vencidos y consume solo los vigentes", async () => {
+    // Lote vencido y más antiguo: 10 kg a 1000 $/kg. Nunca debe consumirse.
+    const ingredientId = await createIngredient({
+      name: "Manteca",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-01-01",
+      expirationDate: "2020-01-01",
+    });
+    await addPurchase(ingredientId, {
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-12-02",
+      expirationDate: "2099-12-31",
+    });
+
+    const recipeId = await createRecipe("Manteca usada", 1, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    const lots = await lotsInFifoOrder(ingredientId);
+    expect(lots[0].remaining_quantity).toBe(10); // vencido, intacto
+    expect(lots[1].remaining_quantity).toBe(0); // vigente, consumido
+
+    expect(created.production.totalCost).toBe(4000);
+
+    const items = await itemsOfProduction(created.production.id);
+    expect(items).toEqual([
+      {
+        ingredient_id: ingredientId,
+        lot_id: lots[1].id,
+        quantity: 2,
+        unit_cost: 2000,
+        total_cost: 4000,
+      },
+    ]);
+  });
+
+  it("calcula el costo con la cantidad requerida redondeada a 3 decimales", async () => {
+    const ingredientId = await createIngredient({
+      name: "Cebolla",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+
+    // 1 kg de receta para 3 porciones: producir 2 pide 0.667 kg (redondeado).
+    const recipeId = await createRecipe("Cebolla salteada", 3, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(created.production.totalCost).toBe(667);
+    expect(created.production.costPerPortion).toBe(333.5);
+
+    const items = await itemsOfProduction(created.production.id);
+    expect(items).toHaveLength(1);
+    expect(items[0].quantity).toBe(0.667);
+    expect(items[0].total_cost).toBe(667);
+
+    const lots = await lotsInFifoOrder(ingredientId);
+    expect(lots[0].remaining_quantity).toBe(0.333);
+  });
+
+  it("acepta la producción cuando el stock es exactamente el requerido", async () => {
+    const ingredientId = await createIngredient({
+      name: "Zapallo",
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await createRecipe("Zapallo asado", 1, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(created.production.totalCost).toBe(4000);
+    expect(created.production.costPerPortion).toBe(4000);
+
+    const lots = await lotsInFifoOrder(ingredientId);
+    expect(lots[0].remaining_quantity).toBe(0);
+  });
+});
+
+describe("API de producción: vencimiento, zona horaria y notas (etapa E4.2)", () => {
+  it("usa la vida útil por defecto de la receta y vence al finalizar el día local", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    // 2026-12-01 en Argentina + 5 días = 2026-12-06 (el día de vencimiento aún sirve).
+    expect(created.production.expirationDate).toBe("2026-12-06");
+    expect(created.production.producedAt).toBe("2026-12-01T12:00:00.000Z");
+  });
+
+  it("respeta la vida útil elegida al producir", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      shelfLifeDays: 2,
+    });
+
+    expect(created.production.expirationDate).toBe("2026-12-03");
+  });
+
+  it("usa la vida útil configurada en la receta cuando no se envía", async () => {
+    const ingredientId = await createIngredient({
+      name: "Lentejas",
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await insertRecipeWithLines(
+      "Receta de 7 días",
+      1,
+      [{ ingredientId, quantity: 1 }],
+      7
+    );
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(created.production.expirationDate).toBe("2026-12-08");
+
+    // Un `shelfLifeDays` vacío equivale a "no enviado": se usa el de la receta.
+    const emptyShelfLife = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      shelfLifeDays: "",
+    });
+    expect(emptyShelfLife.production.expirationDate).toBe("2026-12-08");
+  });
+
+  it("interpreta un datetime local sin zona como hora de Argentina", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T21:30",
+    });
+
+    // 21:30 en Argentina es 00:30 UTC del día siguiente.
+    expect(created.production.producedAt).toBe("2026-12-02T00:30:00.000Z");
+    // El vencimiento cuenta el día local (1/12), no el día UTC (2/12).
+    expect(created.production.expirationDate).toBe("2026-12-06");
+
+    const row = await productionRow(created.production.id);
+    expect(row?.produced_at).toBe("2026-12-02T00:30:00.000Z");
+  });
+
+  it("acepta un ISO con desfase horario y lo guarda en UTC", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T21:30:00-03:00",
+    });
+
+    expect(created.production.producedAt).toBe("2026-12-02T00:30:00.000Z");
+    expect(created.production.expirationDate).toBe("2026-12-06");
+  });
+
+  it("calcula el vencimiento por días calendario aunque cruce el año", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-29T23:30",
+    });
+
+    // 29/12/2026 (local) + 5 días = 03/01/2027.
+    expect(created.production.expirationDate).toBe("2027-01-03");
+  });
+
+  it("recorta las notas y guarda null cuando vienen vacías o ausentes", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const withNotes = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      notes: "  Preparado el lunes  ",
+    });
+    expect(withNotes.production.notes).toBe("Preparado el lunes");
+    expect((await productionRow(withNotes.production.id))?.notes).toBe(
+      "Preparado el lunes"
+    );
+
+    const withEmptyNotes = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      notes: "",
+    });
+    expect(withEmptyNotes.production.notes).toBeNull();
+
+    const withoutNotes = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(withoutNotes.production.notes).toBeNull();
+  });
+});
+
+describe("API de producción: stock insuficiente y atomicidad (etapa E4.2)", () => {
+  it("rechaza con 409 y no escribe nada cuando falta stock", async () => {
+    const ingredientId = await createIngredient({
+      quantity: 1,
+      totalCost: 2000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await createRecipe("Pollo escaso", 1, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const response = await postProduction({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_STOCK_ERROR,
+      details: [
+        {
+          ingredientId,
+          ingredientName: "Pechuga de pollo",
+          required: 2,
+          available: 1,
+          missing: 1,
+        },
+      ],
+    });
+
+    await expectProductionNotWritten(ingredientId, [1]);
+  });
+
+  it("rechaza cuando el único stock está vencido", async () => {
+    const ingredientId = await createIngredient({
+      name: "Queso vencido",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-01-01",
+      expirationDate: "2020-01-01",
+    });
+    const recipeId = await createRecipe("Queso vencido", 1, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const response = await postProduction({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_STOCK_ERROR,
+      details: [
+        {
+          ingredientId,
+          ingredientName: "Queso vencido",
+          required: 1,
+          available: 0,
+          missing: 1,
+        },
+      ],
+    });
+
+    // El lote vencido sigue intacto: solo un descarte explícito lo saca.
+    await expectProductionNotWritten(ingredientId, [10]);
+  });
+
+  it("informa todos los faltantes juntos, no solo el primero", async () => {
+    const lentilsId = await createIngredient({
+      name: "Lentejas",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const riceId = await createIngredient({
+      name: "Arroz",
+      quantity: 0.5,
+      totalCost: 500,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+
+    const recipeId = await createRecipe("Guiso mixto", 1, [
+      { ingredientId: lentilsId, quantity: 2 },
+      { ingredientId: riceId, quantity: 1 },
+    ]);
+
+    const response = await postProduction({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_STOCK_ERROR,
+      details: [
+        {
+          ingredientId: lentilsId,
+          ingredientName: "Lentejas",
+          required: 2,
+          available: 1,
+          missing: 1,
+        },
+        {
+          ingredientId: riceId,
+          ingredientName: "Arroz",
+          required: 1,
+          available: 0.5,
+          missing: 0.5,
+        },
+      ],
+    });
+
+    expect(await countInTable("productions")).toBe(0);
+    expect(await countInTable("production_items")).toBe(0);
+    expect(
+      (await lotsInFifoOrder(lentilsId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([1]);
+    expect(
+      (await lotsInFifoOrder(riceId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([0.5]);
+  });
+
+  it("rechaza cuando falta solo 0.001 y deja el lote intacto", async () => {
+    const ingredientId = await createIngredient({
+      name: "Papa",
+      quantity: 1.999,
+      totalCost: 3998,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await createRecipe("Puré", 1, [
+      { ingredientId, quantity: 2 },
+    ]);
+
+    const response = await postProduction({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_STOCK_ERROR,
+      details: [
+        {
+          ingredientId,
+          ingredientName: "Papa",
+          required: 2,
+          available: 1.999,
+          missing: 0.001,
+        },
+      ],
+    });
+
+    await expectProductionNotWritten(ingredientId, [1.999]);
+  });
+
+  /**
+   * Carrera real por HTTP no es reproducible en un test secuencial: el
+   * pre-chequeo y el `batch()` ocurren dentro del mismo request. Este caso
+   * reproduce la misma condición de forma determinista: la receta tiene dos
+   * líneas del mismo ingrediente (4 kg + 4 kg) sobre un solo lote de 5 kg, así
+   * que el pre-chequeo ve 5 kg para cada línea y el segundo descuento del batch
+   * encuentra stock insuficiente. Es exactamente el escenario de "el stock
+   * cambió después de leerlo" que cubre la guarda de carrera.
+   */
+  it("revierte cabecera y descuentos si el stock cambia durante el consumo", async () => {
+    const ingredientId = await createIngredient({
+      name: "Queso cremoso",
+      quantity: 5,
+      totalCost: 5000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await insertRecipeWithLines("Receta con líneas repetidas", 1, [
+      { ingredientId, quantity: 4 },
+      { ingredientId, quantity: 4 },
+    ]);
+
+    const response = await postProduction({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    // Sin SQL interno ni detalles: solo el mensaje accionable del contrato.
+    expect(await response.json()).toEqual({ error: STOCK_CHANGED_ERROR });
+
+    // El batch es atómico: no queda cabecera, ni items, ni descuentos.
+    await expectProductionNotWritten(ingredientId, [5]);
+  });
+});
+
+describe("API de producción: validaciones de datos (etapa E4.2)", () => {
+  const VALID_DATE = "2026-12-01T12:00:00.000Z";
+
+  it("rechaza un JSON inválido y un cuerpo nulo", async () => {
+    const invalidJson = await api("/api/productions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{ esto no es json",
+    });
+
+    expect(invalidJson.status).toBe(400);
+    expect(await invalidJson.json()).toEqual({
+      error: INVALID_PRODUCTION_DATA_ERROR,
+    });
+
+    const nullBody = await api("/api/productions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "null",
+    });
+
+    expect(nullBody.status).toBe(400);
+    expect(await nullBody.json()).toEqual({
+      error: INVALID_PRODUCTION_DATA_ERROR,
+    });
+
+    expect(await countInTable("productions")).toBe(0);
+  });
+
+  it("rechaza un recipeId inválido", async () => {
+    for (const recipeId of [0, -1, 1.5, "abc"]) {
+      await expectProductionError(
+        { recipeId, portions: 1, producedAt: VALID_DATE },
+        400,
+        INVALID_RECIPE_ID_ERROR
+      );
+    }
+
+    await expectProductionError(
+      { portions: 1, producedAt: VALID_DATE },
+      400,
+      INVALID_RECIPE_ID_ERROR
+    );
+  });
+
+  it("rechaza porciones inválidas", async () => {
+    for (const portions of [0, -2, 1.5, "dos"]) {
+      await expectProductionError(
+        { recipeId: 1, portions, producedAt: VALID_DATE },
+        400,
+        INVALID_PRODUCTION_PORTIONS_ERROR
+      );
+    }
+
+    await expectProductionError(
+      { recipeId: 1, producedAt: VALID_DATE },
+      400,
+      INVALID_PRODUCTION_PORTIONS_ERROR
+    );
+  });
+
+  it("rechaza una fecha de producción inválida o sin hora", async () => {
+    const invalidProducedAt = [
+      "",
+      "2026-12-01",
+      "2026-12-01T25:00",
+      "2026-02-30T10:00",
+      "hoy",
+      123,
+    ];
+
+    for (const producedAt of invalidProducedAt) {
+      await expectProductionError(
+        { recipeId: 1, portions: 1, producedAt },
+        400,
+        INVALID_PRODUCTION_DATE_ERROR
+      );
+    }
+
+    await expectProductionError(
+      { recipeId: 1, portions: 1 },
+      400,
+      INVALID_PRODUCTION_DATE_ERROR
+    );
+  });
+
+  it("rechaza una vida útil inválida", async () => {
+    for (const shelfLifeDays of [0, -1, 1.5, "dos"]) {
+      await expectProductionError(
+        { recipeId: 1, portions: 1, producedAt: VALID_DATE, shelfLifeDays },
+        400,
+        INVALID_SHELF_LIFE_ERROR
+      );
+    }
+  });
+
+  it("responde 404 si la receta no existe", async () => {
+    await expectProductionError(
+      { recipeId: 9999, portions: 1, producedAt: VALID_DATE },
+      404,
+      MISSING_RECIPE_ERROR
+    );
+
+    expect(await countInTable("productions")).toBe(0);
+  });
+
+  it("responde 409 si la receta está inactiva", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Receta dada de baja", 1, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const deleted = await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+
+    await expectProductionError(
+      { recipeId, portions: 1, producedAt: VALID_DATE },
+      409,
+      INACTIVE_RECIPE_PRODUCTION_ERROR
+    );
+
+    expect(await countInTable("productions")).toBe(0);
+    expect(await countInTable("production_items")).toBe(0);
+    expect(
+      (await lotsInFifoOrder(ingredientId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([10]);
+  });
+
+  it("responde 409 si un ingrediente de la receta está inactivo", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Receta con ingrediente inactivo", 1, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    await deactivateIngredient(ingredientId);
+
+    await expectProductionError(
+      { recipeId, portions: 1, producedAt: VALID_DATE },
+      409,
+      "El ingrediente Pechuga de pollo está desactivado. Reactivalo antes de registrar la producción."
+    );
+
+    expect(await countInTable("productions")).toBe(0);
+    expect(await countInTable("production_items")).toBe(0);
+    expect(
+      (await lotsInFifoOrder(ingredientId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([10]);
+  });
+
+  it("rechaza una receta sin ingredientes", async () => {
+    const recipeId = await insertRecipeDirect("Receta vacía", 2, 5, 1);
+
+    await expectProductionError(
+      { recipeId, portions: 1, producedAt: VALID_DATE },
+      400,
+      EMPTY_RECIPE_PRODUCTION_ERROR
+    );
+
+    expect(await countInTable("productions")).toBe(0);
+  });
+
+  it("rechaza una receta con porciones históricas inválidas", async () => {
+    const recipeId = await insertRecipeDirect("Receta sin porciones", 0, 5, 1);
+
+    await expectProductionError(
+      { recipeId, portions: 1, producedAt: VALID_DATE },
+      400,
+      INVALID_RECIPE_PORTIONS_ERROR
+    );
+  });
+
+  it("rechaza cantidades de receta en cero o negativas", async () => {
+    const ingredientId = await createIngredient();
+
+    const zeroQuantityRecipe = await insertRecipeWithLines(
+      "Receta en cero",
+      2,
+      [{ ingredientId, quantity: 0 }]
+    );
+
+    await expectProductionError(
+      { recipeId: zeroQuantityRecipe, portions: 1, producedAt: VALID_DATE },
+      400,
+      INVALID_RECIPE_QUANTITIES_ERROR
+    );
+
+    const negativeQuantityRecipe = await insertRecipeWithLines(
+      "Receta negativa",
+      2,
+      [{ ingredientId, quantity: -1 }]
+    );
+
+    await expectProductionError(
+      { recipeId: negativeQuantityRecipe, portions: 1, producedAt: VALID_DATE },
+      400,
+      INVALID_RECIPE_QUANTITIES_ERROR
+    );
+
+    expect(await countInTable("productions")).toBe(0);
+    expect(await countInTable("production_items")).toBe(0);
+    expect(
+      (await lotsInFifoOrder(ingredientId)).map((lot) => lot.remaining_quantity)
+    ).toEqual([10]);
+  });
+
+  it("responde 405 a los métodos no permitidos", async () => {
+    for (const method of ["PUT", "DELETE", "PATCH"]) {
+      const response = await api("/api/productions", { method });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: "Método no permitido.",
+      });
+    }
+  });
+});
+
+describe("API de producción: listados (etapa E4.2)", () => {
+  it("lista la producción creada y ordena por fecha descendente", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const first = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const second = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-02T12:00:00.000Z",
+    });
+
+    const productions = await listProductions();
+
+    expect(productions).toHaveLength(2);
+    expect(productions[0].id).toBe(second.production.id);
+    expect(productions[0].producedAt).toBe("2026-12-02T12:00:00.000Z");
+    expect(productions[0].remainingPortions).toBe(2);
+    expect(productions[0].totalCost).toBe(4000);
+
+    expect(productions[1].id).toBe(first.production.id);
+    expect(productions[1].producedAt).toBe("2026-12-01T12:00:00.000Z");
+    expect(productions[1].remainingPortions).toBe(1);
+    expect(productions[1].totalCost).toBe(2000);
+  });
+
+  it("incluye en /api/viandas la producción no vencida con stock", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      shelfLifeDays: 3650,
+    });
+
+    const viandas = await listViandas();
+
+    expect(viandas).toHaveLength(1);
+    expect(viandas[0].id).toBe(created.production.id);
+    expect(viandas[0].recipeId).toBe(recipeId);
+    expect(viandas[0].recipeName).toBe("Guiso de lentejas");
+    expect(viandas[0].remainingPortions).toBe(1);
+    expect(viandas[0].producedAt).toBe("2026-12-01T12:00:00.000Z");
+    expect(viandas[0].expirationDate).toBe(
+      created.production.expirationDate
+    );
+    expect(viandas[0].costPerPortion).toBe(2000);
+  });
+
+  it("no lista en /api/viandas una producción vencida, pero sí en el historial", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2020-01-01T12:00:00.000Z",
+    });
+
+    expect(created.production.expirationDate).toBe("2020-01-06");
+
+    const viandas = await listViandas();
+    expect(viandas).toEqual([]);
+
+    const productions = await listProductions();
+    expect(productions.map((production) => production.id)).toEqual([
+      created.production.id,
+    ]);
   });
 });

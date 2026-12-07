@@ -1,5 +1,11 @@
 
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import {
   LayoutDashboard,
@@ -23,6 +29,7 @@ import { sumRemaining, type FifoStockEntry } from "./shared/fifo";
 import { todayInArgentina } from "./shared/dates";
 import { formatMoney, sumMoney } from "./shared/money";
 import {
+  fromInventoryQuantity,
   getRecipeEntryUnit,
   getRecipeEntryUnitLabel,
   isIngredientUnit,
@@ -79,8 +86,46 @@ type Recipe = {
   name: string;
   description: string;
   portions: number;
+  /** Baja lógica: las recetas inactivas se conservan para no perder historial. */
+  active: boolean;
+  /** Vida útil sugerida al producir. La define la receta, no esta pantalla. */
+  defaultShelfLifeDays: number;
   ingredients: RecipeIngredient[];
+  totalCost: number;
+  costPerPortion: number;
+  /**
+   * La API lo calcula con el promedio del stock. Si algún ingrediente no tiene
+   * compras, el costo no es confiable y no se debe mostrar como $0.
+   */
+  costCalculable: boolean;
 };
+
+type RecipeDetailIngredient = {
+  ingredientId: number;
+  ingredientName: string;
+  unit: string;
+  /** Cantidad en la unidad de inventario del ingrediente. */
+  quantity: number;
+  averageUnitCost: number;
+  cost: number;
+};
+
+type RecipeDetail = {
+  id: number;
+  name: string;
+  description: string;
+  portions: number;
+  active: boolean;
+  defaultShelfLifeDays: number;
+  ingredients: RecipeDetailIngredient[];
+  totalCost: number;
+  costPerPortion: number;
+  costCalculable: boolean;
+};
+
+/** Cantidad legible en es-AR: hasta 3 decimales, sin ceros de más. */
+const formatQuantity = (value: number) =>
+  value.toLocaleString("es-AR", { maximumFractionDigits: 3 });
 /**
  * Unidad de inventario del ingrediente, o null si el dato guardado no es una
  * unidad conocida. Evita propagar unidades inválidas a la conversión.
@@ -164,6 +209,25 @@ function App() {
   const [selectedIngredient, setSelectedIngredient] =
     useState<Ingredient | null>(null);
 
+  // Formulario de receta: alta (editingRecipeId === null) o edición completa.
+  const [editingRecipeId, setEditingRecipeId] = useState<number | null>(null);
+  const [recipeFormError, setRecipeFormError] = useState<string | null>(null);
+  const [savingRecipe, setSavingRecipe] = useState(false);
+
+  // Detalle de receta: se carga aparte porque el listado no trae nombres ni
+  // costos por ingrediente.
+  const [selectedRecipeId, setSelectedRecipeId] = useState<number | null>(null);
+  const [recipeDetail, setRecipeDetail] = useState<RecipeDetail | null>(null);
+  const [recipeDetailLoading, setRecipeDetailLoading] = useState(false);
+  const [recipeDetailError, setRecipeDetailError] = useState<string | null>(
+    null
+  );
+  const [recipeActionError, setRecipeActionError] = useState<string | null>(
+    null
+  );
+  const [deactivatingRecipe, setDeactivatingRecipe] = useState(false);
+  const recipeDetailRequestRef = useRef(0);
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setLoadError(null);
@@ -219,6 +283,64 @@ function App() {
     return data;
   }, []);
 
+  /** Recarga el listado de recetas con sus costos calculados por la API. */
+  const reloadRecipes = useCallback(async (): Promise<Recipe[]> => {
+    const response = await fetch("/api/recipes");
+
+    if (!response.ok) {
+      throw new Error("No se pudo actualizar la lista de recetas.");
+    }
+
+    const data = (await response.json()) as Recipe[];
+    setRecipes(data);
+
+    return data;
+  }, []);
+
+  /**
+   * Carga el detalle de una receta. Se guarda el número de pedido para que una
+   * respuesta vieja no pise el detalle de la receta que se abrió después.
+   */
+  const loadRecipeDetail = useCallback(async (recipeId: number) => {
+    const requestId = recipeDetailRequestRef.current + 1;
+    recipeDetailRequestRef.current = requestId;
+
+    setRecipeDetailLoading(true);
+    setRecipeDetailError(null);
+
+    try {
+      const response = await fetch(`/api/recipes/${recipeId}`);
+
+      if (!response.ok) {
+        const errorData = (await response
+          .json()
+          .catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          errorData?.error || "No se pudo cargar el detalle de la receta."
+        );
+      }
+
+      const data = (await response.json()) as RecipeDetail;
+
+      if (recipeDetailRequestRef.current !== requestId) return;
+
+      setRecipeDetail(data);
+    } catch (error) {
+      if (recipeDetailRequestRef.current !== requestId) return;
+
+      setRecipeDetail(null);
+      setRecipeDetailError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el detalle de la receta."
+      );
+    } finally {
+      if (recipeDetailRequestRef.current === requestId) {
+        setRecipeDetailLoading(false);
+      }
+    }
+  }, []);
+
   const [ingredientSearch, setIngredientSearch] = useState("");
   const [showIngredientForm, setShowIngredientForm] = useState(false);
   const [showPurchaseForm, setShowPurchaseForm] = useState(false);
@@ -249,38 +371,40 @@ function App() {
   // Costo promedio ponderado de lo que queda en stock (src/shared/costs.ts).
   const getAverageCost = (ingredient: Ingredient) =>
     weightedAverageUnitCost(toCostLots(ingredient));
+
+  /**
+   * Estado de un vencimiento. "Hoy" se calcula SIEMPRE en la zona horaria de
+   * Argentina (D4 / §4.7): usar la hora local del navegador adelantaba o
+   * atrasaba los vencimientos según dónde estuviera la persona.
+   */
   const getExpirationStatus = (expirationDate: string) => {
-  if (!expirationDate) return "Sin vencimiento";
+    if (!expirationDate) return "Sin vencimiento";
 
-  const today = new Date();
-  const todayString = [
-    today.getFullYear(),
-    String(today.getMonth() + 1).padStart(2, "0"),
-    String(today.getDate()).padStart(2, "0"),
-  ].join("-");
+    const todayString = todayInArgentina();
+    // Las dos fechas se comparan a medianoche UTC para que el cálculo no
+    // dependa del huso del navegador ni de los cambios de horario.
+    const todayDate = Date.parse(`${todayString}T00:00:00Z`);
+    const expiration = Date.parse(`${expirationDate}T00:00:00Z`);
 
-  const todayDate = new Date(`${todayString}T00:00:00`);
-  const expiration = new Date(`${expirationDate}T00:00:00`);
+    if (Number.isNaN(expiration)) return "Sin vencimiento";
 
-  const daysRemaining = Math.round(
-    (expiration.getTime() - todayDate.getTime()) / 86400000
-  );
+    const daysRemaining = Math.round(
+      (expiration - todayDate) / 86400000
+    );
 
-  if (daysRemaining < 0) return "Vencido";
-  if (daysRemaining <= 7) return "Por vencer";
+    if (daysRemaining < 0) return "Vencido";
+    if (daysRemaining <= 7) return "Por vencer";
 
-  return "Vigente";
-};
-const getExpirationStock = (
-  ingredient: Ingredient,
-  status: string
-) => {
-  return ingredient.lots.reduce((total, lot) => {
-    return getExpirationStatus(lot.expirationDate) === status
-      ? total + getRemaining(lot)
-      : total;
-  }, 0);
-};
+    return "Vigente";
+  };
+
+  const getExpirationStock = (ingredient: Ingredient, status: string) => {
+    return ingredient.lots.reduce((total, lot) => {
+      return getExpirationStatus(lot.expirationDate) === status
+        ? total + getRemaining(lot)
+        : total;
+    }, 0);
+  };
 
   const getLatestSupplier = (ingredient: Ingredient) =>
     ingredient.lots[ingredient.lots.length - 1]?.supplier || "";
@@ -705,124 +829,285 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
   }
 };
 
-const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
-  e.preventDefault();
+  const openRecipeDetail = (recipeId: number) => {
+    setSelectedRecipeId(recipeId);
+    setRecipeDetail(null);
+    setRecipeActionError(null);
+    void loadRecipeDetail(recipeId);
+  };
 
-  if (!recipeData.name.trim()) {
-    alert("Escribí un nombre para la receta.");
-    return;
-  }
+  const closeRecipeDetail = () => {
+    // Invalida cualquier respuesta en camino para que no reabra el detalle.
+    recipeDetailRequestRef.current += 1;
+    setSelectedRecipeId(null);
+    setRecipeDetail(null);
+    setRecipeDetailError(null);
+    setRecipeActionError(null);
+    setRecipeDetailLoading(false);
+  };
 
-  if (!Number.isInteger(recipeData.portions) || recipeData.portions <= 0) {
-    alert(
-      "La cantidad de viandas que rinde tiene que ser un número entero mayor que cero."
-    );
-    return;
-  }
-
-  if (recipeData.ingredients.length === 0) {
-    alert("Agregá al menos un ingrediente a la receta.");
-    return;
-  }
-
-  // Las cantidades se cargan en gramos, mililitros o unidades y se guardan en
-  // la unidad del ingrediente. La conversión vive en src/shared/units.ts:
-  // acá no se duplica ninguna cuenta.
-  const ingredientsToSave: { ingredientId: number; quantity: number }[] = [];
-
-  for (const item of recipeData.ingredients) {
-    const ingredient = ingredients.find(
-      (current) => current.id === item.ingredientId
-    );
-
-    if (!ingredient) {
-      alert(
-        "Uno de los ingredientes ya no está disponible. Volvé a cargar la receta."
-      );
-      return;
-    }
-
-    if (!ingredient.active) {
-      alert(
-        `El ingrediente ${ingredient.name} está desactivado. Reactivalo antes de guardar la receta.`
-      );
-      return;
-    }
-
-    if (!(item.quantity > 0)) {
-      alert(`Escribí una cantidad mayor que cero para ${ingredient.name}.`);
-      return;
-    }
-
-    const ingredientUnit = resolveIngredientUnit(ingredient);
-
-    if (!ingredientUnit) {
-      alert(
-        `La unidad de ${ingredient.name} no es válida. Revisá el ingrediente.`
-      );
-      return;
-    }
-
-    const converted = toInventoryQuantity(
-      item.quantity,
-      getRecipeEntryUnit(ingredientUnit),
-      ingredientUnit,
-      ingredient.gramsPerUnit
-    );
-
-    if (!converted.ok) {
-      alert(`${ingredient.name}: ${converted.error.message}`);
-      return;
-    }
-
-    ingredientsToSave.push({
-      ingredientId: item.ingredientId,
-      quantity: converted.quantity,
-    });
-  }
-
-  try {
-    const response = await fetch("/api/recipes", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        name: recipeData.name.trim(),
-        description: recipeData.description,
-        portions: recipeData.portions,
-        ingredients: ingredientsToSave,
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json() as { error?: string };
-      throw new Error(errorData.error || "No se pudo guardar la receta.");
-    }
-
-    const updatedResponse = await fetch("/api/recipes");
-
-    if (!updatedResponse.ok) {
-      throw new Error("No se pudo actualizar la lista de recetas.");
-    }
-
-    const updatedRecipes: Recipe[] = await updatedResponse.json();
-    setRecipes(updatedRecipes);
-
+  const openNewRecipeForm = () => {
+    setEditingRecipeId(null);
     setRecipeData({
       name: "",
       description: "",
       portions: 1,
       ingredients: [],
     });
+    setSelectedRecipeIngredientId("");
+    setRecipeFormError(null);
+    setShowRecipeForm(true);
+  };
 
+  /**
+   * Precarga el formulario para editar una receta completa. La API devuelve las
+   * cantidades en la unidad de inventario del ingrediente y el formulario las
+   * pide en gramos, mililitros o unidades: la conversión se hace con
+   * `fromInventoryQuantity`, sin repetir cuentas acá.
+   */
+  const openEditRecipeForm = (detail: RecipeDetail) => {
+    const items: RecipeIngredient[] = detail.ingredients.map((item) => {
+      const ingredient = ingredients.find(
+        (current) => current.id === item.ingredientId
+      );
+      const unit = isIngredientUnit(item.unit) ? item.unit : null;
+
+      if (!unit) {
+        return { ingredientId: item.ingredientId, quantity: item.quantity };
+      }
+
+      const converted = fromInventoryQuantity(
+        item.quantity,
+        unit,
+        ingredient?.gramsPerUnit ?? null
+      );
+
+      return {
+        ingredientId: item.ingredientId,
+        quantity: converted.ok ? converted.quantity : item.quantity,
+      };
+    });
+
+    setEditingRecipeId(detail.id);
+    setRecipeData({
+      name: detail.name,
+      description: detail.description,
+      portions: detail.portions,
+      ingredients: items,
+    });
+    setSelectedRecipeIngredientId("");
+    setRecipeFormError(null);
+    setShowRecipeForm(true);
+  };
+
+  const closeRecipeForm = () => {
     setShowRecipeForm(false);
-    alert("Receta guardada correctamente.");
-  } catch (error) {
-    console.error("Error al guardar la receta:", error);
-    alert(error instanceof Error ? error.message : "Ocurrió un error.");
-  }
-};
+    setEditingRecipeId(null);
+    setRecipeFormError(null);
+    setSelectedRecipeIngredientId("");
+    setRecipeData({
+      name: "",
+      description: "",
+      portions: 1,
+      ingredients: [],
+    });
+  };
+
+  const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setRecipeFormError(null);
+
+    const name = recipeData.name.trim();
+
+    if (!name) {
+      setRecipeFormError("Escribí un nombre para la receta.");
+      return;
+    }
+
+    if (!Number.isInteger(recipeData.portions) || recipeData.portions <= 0) {
+      setRecipeFormError(
+        "La cantidad de viandas que rinde tiene que ser un número entero mayor que cero."
+      );
+      return;
+    }
+
+    if (recipeData.ingredients.length === 0) {
+      setRecipeFormError("Agregá al menos un ingrediente a la receta.");
+      return;
+    }
+
+    // La API también rechaza ingredientes repetidos; se avisa antes de enviar
+    // para no hacer esperar al usuario por un error previsible.
+    const seenIngredientIds = new Set<number>();
+
+    for (const item of recipeData.ingredients) {
+      if (seenIngredientIds.has(item.ingredientId)) {
+        setRecipeFormError(
+          "Ese ingrediente está repetido en la receta. Revisá la lista."
+        );
+        return;
+      }
+
+      seenIngredientIds.add(item.ingredientId);
+    }
+
+    // Las cantidades se cargan en gramos, mililitros o unidades y se guardan en
+    // la unidad del ingrediente. La conversión vive en src/shared/units.ts:
+    // acá no se duplica ninguna cuenta.
+    const ingredientsToSave: RecipeIngredient[] = [];
+
+    for (const item of recipeData.ingredients) {
+      const ingredient = ingredients.find(
+        (current) => current.id === item.ingredientId
+      );
+
+      if (!ingredient) {
+        setRecipeFormError(
+          "Uno de los ingredientes ya no está disponible. Volvé a cargar la receta."
+        );
+        return;
+      }
+
+      if (!ingredient.active) {
+        setRecipeFormError(
+          `El ingrediente ${ingredient.name} está desactivado. Reactivalo desde el inventario antes de guardar la receta.`
+        );
+        return;
+      }
+
+      if (!(item.quantity > 0)) {
+        setRecipeFormError(
+          `Escribí una cantidad mayor que cero para ${ingredient.name}.`
+        );
+        return;
+      }
+
+      const ingredientUnit = resolveIngredientUnit(ingredient);
+
+      if (!ingredientUnit) {
+        setRecipeFormError(
+          `La unidad de ${ingredient.name} no es válida. Revisá el ingrediente.`
+        );
+        return;
+      }
+
+      const converted = toInventoryQuantity(
+        item.quantity,
+        getRecipeEntryUnit(ingredientUnit),
+        ingredientUnit,
+        ingredient.gramsPerUnit
+      );
+
+      if (!converted.ok) {
+        setRecipeFormError(`${ingredient.name}: ${converted.error.message}`);
+        return;
+      }
+
+      ingredientsToSave.push({
+        ingredientId: item.ingredientId,
+        quantity: converted.quantity,
+      });
+    }
+
+    const isEditing = editingRecipeId !== null;
+    setSavingRecipe(true);
+
+    try {
+      const response = await fetch(
+        isEditing ? `/api/recipes/${editingRecipeId}` : "/api/recipes",
+        {
+          method: isEditing ? "PUT" : "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name,
+            description: recipeData.description.trim(),
+            portions: recipeData.portions,
+            ingredients: ingredientsToSave,
+          }),
+        }
+      );
+
+      if (!response.ok) {
+        const errorData = (await response
+          .json()
+          .catch(() => null)) as { error?: string } | null;
+        throw new Error(
+          errorData?.error ||
+            (isEditing
+              ? "No se pudo actualizar la receta."
+              : "No se pudo guardar la receta.")
+        );
+      }
+
+      await reloadRecipes();
+
+      // El detalle abierto se refresca con los datos y costos actualizados.
+      if (editingRecipeId !== null) {
+        await loadRecipeDetail(editingRecipeId);
+      }
+
+      closeRecipeForm();
+      alert(
+        isEditing
+          ? "Receta actualizada correctamente."
+          : "Receta guardada correctamente."
+      );
+    } catch (error) {
+      setRecipeFormError(
+        error instanceof Error
+          ? error.message
+          : "Ocurrió un error al guardar la receta."
+      );
+    } finally {
+      setSavingRecipe(false);
+    }
+  };
+
+  /**
+   * Baja lógica: la receta queda inactiva y se conserva el historial. Se pide
+   * confirmación porque deja de estar disponible para producir.
+   */
+  const handleDeactivateRecipe = async () => {
+    if (!recipeDetail || !recipeDetail.active) return;
+
+    const confirmed = window.confirm(
+      `Vas a desactivar la receta "${recipeDetail.name}".\n\n` +
+        "Deja de estar disponible para producir, pero se conserva el historial y podés seguir consultándola.\n\n" +
+        "¿Confirmás la desactivación?"
+    );
+
+    if (!confirmed) return;
+
+    setDeactivatingRecipe(true);
+    setRecipeActionError(null);
+
+    try {
+      const response = await fetch(`/api/recipes/${recipeDetail.id}`, {
+        method: "DELETE",
+      });
+
+      if (!response.ok) {
+        const errorData = (await response
+          .json()
+          .catch(() => null)) as { error?: string } | null;
+        throw new Error(errorData?.error || "No se pudo desactivar la receta.");
+      }
+
+      await reloadRecipes();
+      await loadRecipeDetail(recipeDetail.id);
+      alert("Receta desactivada correctamente.");
+    } catch (error) {
+      setRecipeActionError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo desactivar la receta."
+      );
+    } finally {
+      setDeactivatingRecipe(false);
+    }
+  };
 
   /**
    * Vista previa del costo de la receta que se está cargando.
@@ -901,8 +1186,26 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
     };
   })();
 
+  /**
+   * Ingredientes del detalle abierto que todavía no tienen compras con stock:
+   * son los que impiden calcular el costo. Se nombran para que el usuario sepa
+   * qué cargar en vez de ver un "$0" engañoso.
+   */
+  const missingRecipeCostIngredients =
+    recipeDetail === null
+      ? []
+      : recipeDetail.ingredients
+          .filter((item) => {
+            const ingredient = ingredients.find(
+              (current) => current.id === item.ingredientId
+            );
 
-  
+            return (
+              !ingredient ||
+              !ingredient.lots.some((lot) => getRemaining(lot) > 0)
+            );
+          })
+          .map((item) => item.ingredientName);
 
   return (
     <div className="app-layout">
@@ -1261,16 +1564,18 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                 <div>
                   <h2>Mis recetas</h2>
                   <span>
-                    Creá recetas y administrá sus ingredientes.
+                    Creá recetas, revisá sus ingredientes y cuánto cuesta
+                    producirlas.
                   </span>
                 </div>
 
                 <button
-  className="primary-button"
-  onClick={() => setShowRecipeForm(true)}
->
-  + Nueva receta
-</button>
+                  type="button"
+                  className="primary-button"
+                  onClick={openNewRecipeForm}
+                >
+                  + Nueva receta
+                </button>
               </div>
 
               {recipes.length === 0 ? (
@@ -1283,249 +1588,613 @@ const handleSaveRecipe = async (e: FormEvent<HTMLFormElement>) => {
                   </p>
                 </div>
               ) : (
-                <div className="inventory-table-container">
-                  <table className="inventory-table">
-                    <thead>
-                      <tr>
-                        <th>Receta</th>
-                        <th>Rinde</th>
-                        <th>Ingredientes</th>
-                      </tr>
-                    </thead>
-
-                    <tbody>
-                      {recipes.map((recipe) => (
-                        <tr key={recipe.id}>
-                          <td>{recipe.name}</td>
-                          <td>
-                            {recipe.portions === 1
-                              ? "1 vianda"
-                              : `${recipe.portions} viandas`}
-                          </td>
-                          <td>{recipe.ingredients.length}</td>
+                <>
+                  <div className="inventory-table-container">
+                    <table className="inventory-table">
+                      <thead>
+                        <tr>
+                          <th>Receta</th>
+                          <th>Rinde</th>
+                          <th>Ingredientes</th>
+                          <th>Costo total</th>
+                          <th>Costo por vianda</th>
                         </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                      </thead>
+
+                      <tbody>
+                        {recipes.map((recipe) => (
+                          <tr
+                            key={recipe.id}
+                            className="clickable-row"
+                            onClick={() => openRecipeDetail(recipe.id)}
+                          >
+                            <td>
+                              {recipe.name}
+                              <span
+                                className={`ingredient-status ${
+                                  recipe.active ? "active" : "inactive"
+                                }`}
+                              >
+                                {recipe.active ? "Activa" : "Inactiva"}
+                              </span>
+                            </td>
+                            <td>
+                              {recipe.portions === 1
+                                ? "1 vianda"
+                                : `${recipe.portions} viandas`}
+                            </td>
+                            <td>{recipe.ingredients.length}</td>
+                            <td>
+                              {recipe.costCalculable ? (
+                                `$${formatMoney(recipe.totalCost)}`
+                              ) : (
+                                <span
+                                  className="recipe-cost-unavailable"
+                                  title="Falta cargar compras de uno o más ingredientes."
+                                >
+                                  No se puede calcular
+                                </span>
+                              )}
+                            </td>
+                            <td>
+                              {recipe.costCalculable ? (
+                                `$${formatMoney(recipe.costPerPortion)}`
+                              ) : (
+                                <span className="recipe-cost-unavailable">
+                                  No se puede calcular
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <p className="table-note">
+                    El costo se calcula con el precio promedio de tu stock. Si
+                    una receta no se puede calcular, es porque alguno de sus
+                    ingredientes todavía no tiene compras registradas.
+                  </p>
+                </>
               )}
             </>
           )}
-          {showRecipeForm && (
-  <div className="modal-overlay">
-    <div className="ingredient-modal">
-      <div className="modal-header">
-        <div>
-          <h2>Nueva receta</h2>
-          <p>Registrá una preparación y sus ingredientes</p>
-        </div>
 
-        <button
-          type="button"
-          className="modal-close"
-          onClick={() => setShowRecipeForm(false)}
-        >
-          ×
-        </button>
-      </div>
+          {selectedRecipeId !== null && (
+            <div className="modal-overlay" onClick={closeRecipeDetail}>
+              <div
+                className="ingredient-modal recipe-detail-modal"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="modal-header">
+                  <div>
+                    <h2>
+                      {recipeDetail ? recipeDetail.name : "Receta"}
+                      {recipeDetail && (
+                        <span
+                          className={`ingredient-status ${
+                            recipeDetail.active ? "active" : "inactive"
+                          }`}
+                        >
+                          {recipeDetail.active ? "Activa" : "Inactiva"}
+                        </span>
+                      )}
+                    </h2>
+                    <p>
+                      {recipeDetail?.description ||
+                        "Detalle de la receta y sus costos"}
+                    </p>
+                  </div>
 
-      <form className="ingredient-form" onSubmit={handleSaveRecipe}>
-      
-        <h3>Datos de la receta</h3>
+                  <div className="modal-header-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        if (recipeDetail) openEditRecipeForm(recipeDetail);
+                      }}
+                      disabled={!recipeDetail || recipeDetailLoading}
+                    >
+                      Editar receta
+                    </button>
 
-        <label>Nombre de la receta</label>
-        <input
-          type="text"
-          placeholder="Ej: Pollo con arroz"
-          value={recipeData.name}
-          onChange={(e) =>
-            setRecipeData({ ...recipeData, name: e.target.value })
-          }
-        />
+                    {recipeDetail?.active && (
+                      <button
+                        type="button"
+                        className="secondary-button danger-button"
+                        onClick={() => void handleDeactivateRecipe()}
+                        disabled={deactivatingRecipe}
+                      >
+                        {deactivatingRecipe
+                          ? "Desactivando..."
+                          : "Desactivar receta"}
+                      </button>
+                    )}
 
-        <label>Descripción</label>
-        <input
-          type="text"
-          placeholder="Descripción opcional"
-          value={recipeData.description}
-          onChange={(e) =>
-            setRecipeData({ ...recipeData, description: e.target.value })
-          }
-        />
+                    <button
+                      type="button"
+                      className="modal-close"
+                      onClick={closeRecipeDetail}
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
 
-        <label>Cantidad de viandas que rinde</label>
-        <input
-          type="number"
-          min="1"
-          value={recipeData.portions}
-          onChange={(e) =>
-            setRecipeData({
-              ...recipeData,
-              portions: Number(e.target.value),
-            })
-          }
-        />
+                {recipeActionError && (
+                  <div className="form-error-banner" role="alert">
+                    {recipeActionError}
+                  </div>
+                )}
 
+                {recipeDetailLoading && !recipeDetail && (
+                  <div className="status-banner" role="status">
+                    Cargando el detalle de la receta…
+                  </div>
+                )}
 
-<h3>Ingredientes de la receta</h3>
+                {recipeDetailError && (
+                  <div className="status-banner error" role="alert">
+                    <div>
+                      <strong>No pudimos cargar la receta.</strong>
+                      <p>{recipeDetailError}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        if (selectedRecipeId !== null) {
+                          void loadRecipeDetail(selectedRecipeId);
+                        }
+                      }}
+                    >
+                      Reintentar
+                    </button>
+                  </div>
+                )}
 
-<div className="form-group">
-  <label>Seleccionar ingrediente del inventario</label>
+                {recipeDetail && (
+                  <>
+                    <div className="recipe-detail-meta">
+                      <div>
+                        <span>Rinde</span>
+                        <strong>
+                          {recipeDetail.portions === 1
+                            ? "1 vianda"
+                            : `${recipeDetail.portions} viandas`}
+                        </strong>
+                      </div>
 
-  <select
-    value={selectedRecipeIngredientId}
-    onChange={(e) => setSelectedRecipeIngredientId(e.target.value)}
-  >
-    <option value="">Elegí un ingrediente</option>
+                      <div>
+                        <span>Vida útil por defecto</span>
+                        <strong>
+                          {recipeDetail.defaultShelfLifeDays === 1
+                            ? "1 día"
+                            : `${recipeDetail.defaultShelfLifeDays} días`}
+                        </strong>
+                      </div>
 
-    {availableRecipeIngredients.map((ingredient) => (
-      <option key={ingredient.id} value={ingredient.id}>
-        {ingredient.name}
-      </option>
-    ))}
-  </select>
+                      <div>
+                        <span>Ingredientes</span>
+                        <strong>{recipeDetail.ingredients.length}</strong>
+                      </div>
+                    </div>
 
-  {activeIngredients.length === 0 && (
-    <small className="form-hint">
-      No hay ingredientes activos. Reactivá uno desde el inventario para crear
-      recetas.
-    </small>
-  )}
+                    <h3>Ingredientes de la receta</h3>
 
-  {activeIngredients.length > 0 &&
-    availableRecipeIngredients.length === 0 && (
-      <small className="form-hint">
-        Ya agregaste todos los ingredientes activos a esta receta.
-      </small>
-    )}
+                    <div className="inventory-table-container">
+                      <table className="inventory-table">
+                        <thead>
+                          <tr>
+                            <th>Ingrediente</th>
+                            <th>Cantidad</th>
+                            <th>Equivale a</th>
+                            <th>Costo promedio</th>
+                            <th>Costo</th>
+                          </tr>
+                        </thead>
 
-  <button
-    type="button"
-    className="secondary-button"
-    disabled={!selectedRecipeIngredientId}
-    onClick={() => {
-      const ingredientId = Number(selectedRecipeIngredientId);
+                        <tbody>
+                          {recipeDetail.ingredients.map((item) => {
+                            const ingredient = ingredients.find(
+                              (current) => current.id === item.ingredientId
+                            );
+                            const unit = isIngredientUnit(item.unit)
+                              ? item.unit
+                              : null;
+                            const hasStock =
+                              ingredient !== undefined &&
+                              ingredient.lots.some(
+                                (lot) => getRemaining(lot) > 0
+                              );
 
-      setRecipeData({
-        ...recipeData,
-        ingredients: [
-          ...recipeData.ingredients,
-          { ingredientId, quantity: 0 },
-        ],
-      });
+                            let equivalence = "—";
 
-      setSelectedRecipeIngredientId("");
-    }}
-  >
-    + Agregar ingrediente
-  </button>
-</div>
+                            if (unit) {
+                              const entryUnit = getRecipeEntryUnit(unit);
 
-<div className="recipe-ingredients-list">
-  <h4>Ingredientes agregados</h4>
+                              if (entryUnit !== unit) {
+                                const converted = fromInventoryQuantity(
+                                  item.quantity,
+                                  unit,
+                                  ingredient?.gramsPerUnit ?? null
+                                );
 
-  {recipeData.ingredients.length === 0 ? (
-    <p>Todavía no agregaste ingredientes.</p>
-  ) : (
-  recipeData.ingredients.map((item) => {
-    const ingredient = ingredients.find(
-      (current) => current.id === item.ingredientId
-    );
+                                if (converted.ok) {
+                                  equivalence = `${formatQuantity(
+                                    converted.quantity
+                                  )} ${getRecipeEntryUnitLabel(entryUnit)}`;
+                                }
+                              }
+                            }
 
-    if (!ingredient) return null;
+                            return (
+                              <tr key={item.ingredientId}>
+                                <td>
+                                  {item.ingredientName}
+                                  {ingredient && !ingredient.active && (
+                                    <span className="ingredient-status inactive">
+                                      Inactivo
+                                    </span>
+                                  )}
+                                </td>
+                                <td>
+                                  {formatQuantity(item.quantity)} {item.unit}
+                                </td>
+                                <td>{equivalence}</td>
+                                <td>
+                                  {hasStock
+                                    ? `$${formatMoney(
+                                        item.averageUnitCost
+                                      )} por ${item.unit}`
+                                    : "Sin compras"}
+                                </td>
+                                <td>
+                                  {hasStock
+                                    ? `$${formatMoney(item.cost)}`
+                                    : "No se puede calcular"}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
 
-    const ingredientUnit = resolveIngredientUnit(ingredient);
-    const recipeUnit = ingredientUnit
-      ? getRecipeEntryUnitLabel(getRecipeEntryUnit(ingredientUnit))
-      : "cantidad";
+                    {!recipeDetail.costCalculable &&
+                      missingRecipeCostIngredients.length > 0 && (
+                        <p className="table-note">
+                          No se puede calcular el costo porque falta cargar
+                          compras de: {missingRecipeCostIngredients.join(", ")}.
+                          Registrá una compra de esos ingredientes y volvé a
+                          consultar.
+                        </p>
+                      )}
 
-    return (
-      <div key={item.ingredientId} className="form-group">
-        <label>
-          {ingredient.name} ({recipeUnit})
-        </label>
+                    <div className="recipe-cost-summary">
+                      <h3>Costos de la receta</h3>
 
-        <input
-          type="number"
-          min="0"
-          step="0.001"
-          placeholder={`Cantidad en ${recipeUnit}`}
-          value={item.quantity || ""}
-          onChange={(e) => {
-            setRecipeData({
-              ...recipeData,
-              ingredients: recipeData.ingredients.map((current) =>
-                current.ingredientId === item.ingredientId
-                  ? { ...current, quantity: Number(e.target.value) }
-                  : current
-              ),
-            });
-          }}
-        />
+                      {recipeDetail.costCalculable ? (
+                        <>
+                          <p>
+                            Costo total de preparación:
+                            <strong>
+                              ${formatMoney(recipeDetail.totalCost)}
+                            </strong>
+                          </p>
 
-        <button
-          type="button"
-          className="secondary-button"
-          onClick={() => {
-            setRecipeData({
-              ...recipeData,
-              ingredients: recipeData.ingredients.filter(
-                (current) =>
-                  current.ingredientId !== item.ingredientId
-              ),
-            });
-          }}
-        >
-          Quitar ingrediente
-        </button>
-      </div>
-    );
-  })
-)}
-</div>
+                          <p>
+                            Costo por vianda:
+                            <strong>
+                              ${formatMoney(recipeDetail.costPerPortion)}
+                            </strong>
+                          </p>
+                        </>
+                      ) : (
+                        <p className="form-error">
+                          No se puede calcular con los datos actuales.
+                        </p>
+                      )}
+                    </div>
 
-
-        <div className="recipe-cost-summary">
-          <h3>Costos de la receta</h3>
-
-          {recipeCostPreview === null ? (
-            <p>
-              Cargá las cantidades para ver el costo estimado con el precio
-              promedio de tu stock.
-            </p>
-          ) : recipeCostPreview.ok ? (
-            <>
-              <p>
-                Costo total de preparación:
-                <strong>${formatMoney(recipeCostPreview.totalCost)}</strong>
-              </p>
-
-              <p>
-                Costo por vianda:
-                <strong>${formatMoney(recipeCostPreview.costPerPortion)}</strong>
-              </p>
-            </>
-          ) : (
-            <p className="form-error">{recipeCostPreview.message}</p>
+                    {!recipeDetail.active && (
+                      <p className="table-note">
+                        Esta receta está desactivada: no se puede usar para
+                        producir y se conserva para no perder el historial.
+                      </p>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
           )}
-        </div>
-        <div className="form-actions">
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={() => setShowRecipeForm(false)}
-          >
-            Cancelar
-          </button>
+          {showRecipeForm && (
+            <div className="modal-overlay">
+              <div className="ingredient-modal">
+                <div className="modal-header">
+                  <div>
+                    <h2>
+                      {editingRecipeId === null
+                        ? "Nueva receta"
+                        : "Editar receta"}
+                    </h2>
+                    <p>
+                      {editingRecipeId === null
+                        ? "Registrá una preparación y sus ingredientes"
+                        : "Actualizá los datos y los ingredientes de la receta"}
+                    </p>
+                  </div>
 
-          <button type="submit" className="primary-button">
-            Guardar receta
-          </button>
-        </div>
-      </form>
-    </div>
-  </div>
-)}
+                  <button
+                    type="button"
+                    className="modal-close"
+                    onClick={closeRecipeForm}
+                    aria-label="Cerrar"
+                  >
+                    ×
+                  </button>
+                </div>
+
+                <form className="ingredient-form" onSubmit={handleSaveRecipe}>
+                  {recipeFormError && (
+                    <div className="form-error-banner" role="alert">
+                      {recipeFormError}
+                    </div>
+                  )}
+
+                  <h3>Datos de la receta</h3>
+
+                  <label htmlFor="recipe-name">Nombre de la receta</label>
+                  <input
+                    id="recipe-name"
+                    type="text"
+                    placeholder="Ej: Pollo con arroz"
+                    value={recipeData.name}
+                    onChange={(e) =>
+                      setRecipeData({ ...recipeData, name: e.target.value })
+                    }
+                    required
+                  />
+
+                  <label htmlFor="recipe-description">Descripción</label>
+                  <input
+                    id="recipe-description"
+                    type="text"
+                    placeholder="Descripción opcional"
+                    value={recipeData.description}
+                    onChange={(e) =>
+                      setRecipeData({
+                        ...recipeData,
+                        description: e.target.value,
+                      })
+                    }
+                  />
+
+                  <label htmlFor="recipe-portions">
+                    Cantidad de viandas que rinde
+                  </label>
+                  <input
+                    id="recipe-portions"
+                    type="number"
+                    min="1"
+                    step="1"
+                    value={recipeData.portions}
+                    onChange={(e) =>
+                      setRecipeData({
+                        ...recipeData,
+                        portions: Number(e.target.value),
+                      })
+                    }
+                    required
+                  />
+                  <small className="form-hint">
+                    Es la cantidad de viandas que sale de esta preparación.
+                  </small>
+
+                  <h3>Ingredientes de la receta</h3>
+
+                  <div className="form-group">
+                    <label htmlFor="recipe-ingredient-select">
+                      Seleccionar ingrediente del inventario
+                    </label>
+
+                    <select
+                      id="recipe-ingredient-select"
+                      value={selectedRecipeIngredientId}
+                      onChange={(e) =>
+                        setSelectedRecipeIngredientId(e.target.value)
+                      }
+                    >
+                      <option value="">Elegí un ingrediente</option>
+
+                      {availableRecipeIngredients.map((ingredient) => (
+                        <option key={ingredient.id} value={ingredient.id}>
+                          {ingredient.name}
+                        </option>
+                      ))}
+                    </select>
+
+                    {activeIngredients.length === 0 && (
+                      <small className="form-hint">
+                        No hay ingredientes activos. Reactivá uno desde el
+                        inventario para crear recetas.
+                      </small>
+                    )}
+
+                    {activeIngredients.length > 0 &&
+                      availableRecipeIngredients.length === 0 && (
+                        <small className="form-hint">
+                          Ya agregaste todos los ingredientes activos a esta
+                          receta.
+                        </small>
+                      )}
+
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={!selectedRecipeIngredientId}
+                      onClick={() => {
+                        const ingredientId = Number(
+                          selectedRecipeIngredientId
+                        );
+
+                        setRecipeData({
+                          ...recipeData,
+                          ingredients: [
+                            ...recipeData.ingredients,
+                            { ingredientId, quantity: 0 },
+                          ],
+                        });
+
+                        setSelectedRecipeIngredientId("");
+                      }}
+                    >
+                      + Agregar ingrediente
+                    </button>
+                  </div>
+
+                  <div className="recipe-ingredients-list">
+                    <h4>Ingredientes agregados</h4>
+
+                    {recipeData.ingredients.length === 0 ? (
+                      <p>Todavía no agregaste ingredientes.</p>
+                    ) : (
+                      recipeData.ingredients.map((item) => {
+                        const ingredient = ingredients.find(
+                          (current) => current.id === item.ingredientId
+                        );
+
+                        if (!ingredient) return null;
+
+                        const ingredientUnit =
+                          resolveIngredientUnit(ingredient);
+                        const recipeUnit = ingredientUnit
+                          ? getRecipeEntryUnitLabel(
+                              getRecipeEntryUnit(ingredientUnit)
+                            )
+                          : "cantidad";
+                        const quantityInputId = `recipe-ingredient-${item.ingredientId}`;
+
+                        return (
+                          <div
+                            key={item.ingredientId}
+                            className="form-group"
+                          >
+                            <label htmlFor={quantityInputId}>
+                              {ingredient.name} ({recipeUnit})
+                            </label>
+
+                            <input
+                              id={quantityInputId}
+                              type="number"
+                              min="0"
+                              step="0.001"
+                              placeholder={`Cantidad en ${recipeUnit}`}
+                              value={item.quantity || ""}
+                              onChange={(e) => {
+                                setRecipeData({
+                                  ...recipeData,
+                                  ingredients: recipeData.ingredients.map(
+                                    (current) =>
+                                      current.ingredientId ===
+                                      item.ingredientId
+                                        ? {
+                                            ...current,
+                                            quantity: Number(e.target.value),
+                                          }
+                                        : current
+                                  ),
+                                });
+                              }}
+                            />
+
+                            {!ingredient.active && (
+                              <small className="form-hint">
+                                Este ingrediente está desactivado. Reactivalo
+                                desde el inventario para poder guardar la
+                                receta.
+                              </small>
+                            )}
+
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => {
+                                setRecipeData({
+                                  ...recipeData,
+                                  ingredients:
+                                    recipeData.ingredients.filter(
+                                      (current) =>
+                                        current.ingredientId !==
+                                        item.ingredientId
+                                    ),
+                                });
+                              }}
+                            >
+                              Quitar ingrediente
+                            </button>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  <div className="recipe-cost-summary">
+                    <h3>Costos de la receta</h3>
+
+                    {recipeCostPreview === null ? (
+                      <p>
+                        Cargá las cantidades para ver el costo estimado con el
+                        precio promedio de tu stock.
+                      </p>
+                    ) : recipeCostPreview.ok ? (
+                      <>
+                        <p>
+                          Costo total de preparación:
+                          <strong>
+                            ${formatMoney(recipeCostPreview.totalCost)}
+                          </strong>
+                        </p>
+
+                        <p>
+                          Costo por vianda:
+                          <strong>
+                            ${formatMoney(recipeCostPreview.costPerPortion)}
+                          </strong>
+                        </p>
+                      </>
+                    ) : (
+                      <p className="form-error">{recipeCostPreview.message}</p>
+                    )}
+                  </div>
+
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={closeRecipeForm}
+                      disabled={savingRecipe}
+                    >
+                      Cancelar
+                    </button>
+
+                    <button
+                      type="submit"
+                      className="primary-button"
+                      disabled={savingRecipe}
+                    >
+                      {savingRecipe
+                        ? "Guardando..."
+                        : editingRecipeId === null
+                          ? "Guardar receta"
+                          : "Guardar cambios"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          )}
 
           {showIngredientForm && (
             <div className="modal-overlay">

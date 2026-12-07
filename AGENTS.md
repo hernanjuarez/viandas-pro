@@ -1,7 +1,7 @@
 # Viandas Pro — Contexto del proyecto y reglas de desarrollo
 
 > Fuente de verdad para cualquier agente o desarrollador que trabaje en este repositorio.
-> Última actualización: 2026-12-03 (cierre de N3 y N4 sobre E2).
+> Última actualización: 2026-12-06 (cierre de E3; migraciones 0001-0006 aplicadas en local y validación manual aprobada).
 > Si una decisión de producto cambia, actualizar este archivo antes de programar.
 
 ---
@@ -24,17 +24,17 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 
 ## 2. Estado actual verificado
 
-> Actualizado el **2026-12-03** al cerrar la reactivación y el cambio de unidad de **E2**. El refactor del backend quedó en `5357b79` y la API de ingredientes/compras en `56c5d3c`; los cambios de esta etapa están en el árbol de trabajo y **todavía no se commitearon**.
+> Actualizado el **2026-12-06** al cerrar **E3**. Validación manual en navegador aprobada (ingredientes, recetas, detalle, edición, cálculo de costos y desactivación). Verificación técnica: `tsc --noEmit` OK, Vitest **305/305** OK, `vite build` OK (worker y cliente). Migraciones D1 **0001–0006 aplicadas en local**; la base local está inicializada y vacía de datos comerciales (sin ingredientes ni recetas cargadas). No se recuperaron datos anteriores. Cambios de E2/E3/fixes están en el árbol de trabajo (sin commit).
 
 ### 2.1 Lo que funciona hoy
 
 | Módulo | Estado | Evidencia |
 |---|---|---|
 | Ingredientes e inventario | API y UI funcionales | `GET/POST/PUT/DELETE /api/ingredients` (`src/server/ingredients.ts`, `ingredient.ts`, `ingredients-data.ts`); edición, baja lógica, reactivación (`active: true`) y cambio de unidad solo sin compras ni recetas; stock físico/disponible/vencido, costo promedio ponderado por `remaining_quantity`, valor de inventario y detalle de lotes (`src/App.tsx`). La UI permite editar y reactivar desde el detalle, muestra badges Activo/Inactivo y excluye inactivos de los selectores de compra y receta (N4). Las compras y las recetas nuevas ya rechazan ingredientes inactivos (N3) |
-| Compras | Funcional | Cada compra crea un lote con `remaining_quantity = quantity` y `unit_cost = total / cantidad` redondeado a 6 decimales; modal con confirmación |
-| Recetas | Alta + listado | `GET/POST /api/recipes`; el formulario pide gramos, mililitros o unidades, convierte a la unidad del ingrediente y muestra costo total y por vianda con el promedio del stock |
+| Compras | Funcional | Cada compra crea un lote con `remaining_quantity = quantity` y `unit_cost = total / cantidad` redondeado a 6 decimales; modal con confirmación; historial `GET /api/purchases` |
+| Recetas | Funcional (E3) | `GET/POST/PUT/DELETE /api/recipes` y `GET /api/recipes/:id` (`src/server/recipes.ts`, `src/index.ts`); listado con costo total y costo por porción, detalle con ingredientes/cantidades/equivalencias/costos, edición completa, baja lógica (`active = 0`) idempotente. Validaciones: nombre de receta duplicado (API), ingrediente repetido en receta, ingrediente inexistente/inactivo, cantidades/porciones inválidas, receta sin ingredientes. Escrituras con `batch()` |
 | Módulos compartidos | Funcional y testeado | `src/shared/money.ts`, `units.ts`, `fifo.ts`, `costs.ts`, `dates.ts` |
-| Esquema del MVP | `0001`–`0004` en local; `0005`/`0006` pendientes | `migrations/0001`–`0004` aplicadas en la base local; `0005_e2_ingredients.sql` y `0006_nutrition.sql` existen y se usan en los tests, pero **no se aplicaron** a la base local ni a la remota (requiere autorización) |
+| Esquema del MVP | `0001`–`0006` aplicadas en local | Migraciones aplicadas en D1 local; base inicializada y vacía de datos comerciales. La aplicación remota no fue modificada por esta sesión |
 | Estados de carga / error | Funcional | Banner de carga, vacío y error con reintento (`src/App.tsx`) |
 | Navegación / diseño | Shell visual | Menú 1.0; secciones fuera de alcance deshabilitadas |
 
@@ -56,31 +56,34 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 | E2-b | La unidad solo se bloqueaba por compras | El cambio de unidad se rechaza si hay compras **o** filas en `recipe_ingredients`; si la unidad no cambia, la edición se permite | E2 |
 | E2-c (N3) | Se podía comprar y crear recetas con ingredientes inactivos | `POST /api/ingredients` (compra sobre existente) y `POST /api/recipes` responden `409` si el ingrediente está inactivo, sin crear lote, cabecera ni líneas; los ingredientes inexistentes conservan `404`/`400` | E2 |
 | E2-d (N4) | La UI no permitía editar ni reactivar ingredientes | El detalle ofrece Editar y Reactivar; la edición reutiliza `PUT` con datos maestros, `gramsPerMl` y nutrición (sin `active`) y la reactivación envía solo `{ "active": true }`. Listado y detalle muestran badge Activo/Inactivo; los selectores de compra y receta solo muestran activos y los inactivos quedan fuera de la alerta de stock bajo | E2 |
+| E3-a | Recetas sin detalle/edición/baja | `GET/PUT/DELETE /api/recipes/:id`; detalle con ingredientes/cantidades/equivalencias/costos; edición completa; baja lógica (`active=0`) idempotente | E3 |
+| E3-b | Recetas sin validaciones de duplicado/inactivos/atomicidad | Nombre duplicado en API (409), ingrediente repetido en receta (400), inexistente/inactivo/ cantidades validadas; escritura atómica con `batch()` en POST/PUT | E3 |
+| N2 | `getExpirationStatus` usaba hora local del navegador | La UI calcula “hoy” con `todayInArgentina()` (`America/Argentina/Buenos_Aires`) | E3 |
 
 ### 2.3 Pendientes conocidos
 
 | # | Severidad | Problema | Etapa |
 |---|---|---|---|
-| E7 | Media | `POST /api/ingredients` y `POST /api/recipes` insertan cabecera y detalle sin `batch()` | E2 / E7 |
-| E12 | Baja | El aviso de duplicado ya existe en la API (`name_key` + 409) y el formulario de edición lo muestra dentro del modal; falta aplicar `0005` para la garantía de esquema | E2 |
-| N1 | Baja | El formulario de recetas no valida duplicados de ingrediente ni muestra el costo en el listado | E3 |
-| N2 | Baja | `getExpirationStatus` de la UI todavía calcula “hoy” con la hora local del navegador en vez de `todayInArgentina()` | E2 |
-| N5 | Alta | Las migraciones `0005_e2_ingredients.sql` y `0006_nutrition.sql` no se aplicaron a la base local ni a la remota; requieren autorización explícita | E2 |
+| E7 | Media | `POST /api/ingredients` (alta de ingrediente nuevo) todavía inserta cabecera y lote en `batch()` pero el vínculo usa subselect por `name_key` (seguro con índice único); revisar si se quiere simplificar. `POST/PUT` de recetas ya usan `batch()` | E2 / deuda |
+| E12 | Baja | El aviso de duplicado de ingrediente ya existe en la API (`name_key` + 409) y la UI lo muestra; la garantía de esquema depende de 0005 aplicada (en local ya aplicada) | E2 |
+| N1 | Baja | UX de recetas: se puede mejorar la prevención de duplicados en el formulario antes de enviar y mostrar más contexto de costo en listado (el costo total/por porción ya se muestra) | E3 |
+| N6 | Baja | `POST /api/recipes` vincula líneas con `SELECT id FROM recipes ORDER BY id DESC LIMIT 1` dentro del `batch()` (bajo riesgo en D1 serializado/uso actual; menos robusto que `RETURNING`/identidad inequívoca) | E3 |
+| N7 | Baja | Falta test explícito de `PUT /api/recipes/:id` con JSON malformado → 400 (fix aplicado; suite existente no lo cubre) | E3 |
 
 ### 2.4 Cobertura del MVP
 
 | Requisito | Cobertura |
 |---|---|
 | Ingredientes e inventario | ~95 % (API y UI de edición, baja, reactivación, cambio de unidad condicionado, badges y filtrado de selectores) |
-| Compras y costos | ~60 % (sin historial global ni edición) |
-| Recetas y costo por porción | ~65 % (alta con conversión y costo correcto, listado básico; falta detalle y edición) |
-| Esquema de datos | Definido en migraciones `0001`–`0006`; base local aplicada hasta `0004` |
+| Compras y costos | ~60 % (sin edición de compras; historial disponible) |
+| Recetas y costo por porción | ~90 % (alta, listado, detalle, edición, baja lógica, validaciones y costos; queda pulido menor de UX) |
+| Esquema de datos | Migraciones `0001`–`0006` aplicadas en local (base inicializada, vacía de datos comerciales) |
 | Producción y descuento de stock | 0 % |
 | Ventas individuales y packs | 0 % |
 | Ingresos, costos y ganancias | ~5 % (solo valor de inventario) |
 | Dashboard básico | ~40 % (4 indicadores reales de stock y recetas; faltan ingresos, costos, ganancia y producción) |
 
-**Conclusión:** la base técnica está lista y el inventario y las recetas ya son confiables. Falta construir el núcleo del negocio (producción → stock de viandas → venta → resultado).
+**Conclusión:** la base técnica está lista y el inventario y las recetas son operables en local. Falta construir el núcleo del negocio (producción → stock de viandas → venta → resultado).
 
 ---
 
@@ -429,16 +432,15 @@ Reglas de UI:
 |---|---|---|---|
 | E0 | Estabilización: migraciones, tests, errores visibles, ocultar secciones inertes | — | ✅ Cerrada |
 | E1 | Esquema y migración `0004`, normalización de unidades, módulos compartidos de costos/FIFO | E0 | ✅ Cerrada |
-| E2 | Cierre de ingredientes y compras: edición, baja lógica, reactivación, cambio de unidad, historial y consistencia de vencidos | E1 | 🔄 En curso |
-| E3 | Cierre de recetas: listado, detalle, costo por porción correcto, edición | E2 | Pendiente |
+| E2 | Cierre de ingredientes y compras: edición, baja lógica, reactivación, cambio de unidad, historial y consistencia de vencidos | E1 | ✅ Cerrada (código + migraciones 0005/0006 aplicadas en local + validación manual) |
+| E3 | Cierre de recetas: listado, detalle, costo por porción correcto, edición | E2 | ✅ Cerrada (validación manual y técnica aprobada) |
 | E4 | Producción: validación de stock, consumo FIFO, costo real, lote de viandas | E3 | Pendiente |
 | E5 | Stock de viandas y descartes con historial y pérdidas | E4 | Pendiente |
 | E6 | Ventas individuales y packs personalizados con costo snapshot y ganancia | E5 | Pendiente |
 | E7 | Dashboard real y estadísticas básicas del período | E6 | Pendiente |
 | E8 | Refactor de UI, QA integral, datos demo, documentación y deploy | E7 | Pendiente |
 
-> **Estado de E2 (2026-12-03):** reactivación, cambio de unidad, bloqueo de compras/recetas nuevas con ingredientes inactivos (N3) y la UI de administración de ingredientes (N4) **completados**. Queda pendiente, explícitamente:
-> 1. Aplicar las migraciones `0005_e2_ingredients.sql` y `0006_nutrition.sql`, que requiere autorización explícita (ver N5). La verificación visual de N4 también queda pendiente hasta entonces.
+> **Estado de E2/E3 (2026-12-06):** E2 y E3 cerradas con validación manual aprobada. Migraciones `0001`–`0006` aplicadas en D1 local (autorizado). La base local quedó inicializada y vacía de datos comerciales; no se recuperaron datos anteriores. Pendientes no bloqueantes: N1 (pulido UX recetas), N6 (robustez de vínculo de líneas en POST receta), N7 (test JSON inválido en PUT receta). No avanzar a E4 sin autorización explícita.
 
 ---
 

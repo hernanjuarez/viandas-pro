@@ -1,8 +1,9 @@
 import { corsHeaders, json } from "./server/http";
 import { handleIngredient } from "./server/ingredient";
 import { handleIngredients } from "./server/ingredients";
+import { handleProductions, handleViandas } from "./server/productions";
 import { handlePurchases } from "./server/purchases";
-import { handleRecipes } from "./server/recipes";
+import { handleRecipe, handleRecipes } from "./server/recipes";
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -32,6 +33,26 @@ export default {
 
     if (url.pathname === "/api/recipes") {
       return handleRecipes(request, env);
+    }
+
+    // RUTA DE UNA RECETA (detalle, edición y baja)
+    // Igual que con los ingredientes, la expresión regular sólo captura
+    // "/api/recipes/<id>" con dígitos, y la ruta exacta se evalúa antes.
+    const recipeIdMatch = url.pathname.match(/^\/api\/recipes\/(\d+)$/);
+
+    if (recipeIdMatch) {
+      return handleRecipe(request, env, Number(recipeIdMatch[1]));
+    }
+
+    // PRODUCCIÓN Y STOCK DE VIANDAS (solo lectura en E4.1)
+    // El alta de producción (POST) llega en E4.2; por ahora los handlers
+    // responden 405 para cualquier método distinto de GET.
+    if (url.pathname === "/api/productions") {
+      return handleProductions(request, env);
+    }
+
+    if (url.pathname === "/api/viandas") {
+      return handleViandas(request, env);
     }
 
     return json({ error: "Ruta no encontrada." }, 404);

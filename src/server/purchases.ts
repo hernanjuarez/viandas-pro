@@ -2,6 +2,45 @@ import { roundMoney } from "../shared/money";
 import { json } from "./http";
 import type { PurchaseRow } from "./types";
 
+/**
+ * Error esperable cuando la columna `ingredients.active` todavía no existe
+ * porque la migración 0005 no se aplicó. Se detecta por mensaje (`no such
+ * column: i.active`) porque D1 no expone un código de error de esquema tipado.
+ */
+function isMissingActiveColumnError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such column/i.test(message) && /active/i.test(message);
+}
+
+/**
+ * Historial de compras sobre `ingredient_lots` (cada compra es un lote).
+ *
+ * `active` viaja siempre en la respuesta. Si la columna todavía no existe
+ * (0005 pendiente) se selecciona la constante 1: antes de la baja lógica todos
+ * los ingredientes eran activos, así que el contrato no cambia y no se
+ * inventan datos.
+ */
+function buildPurchasesQuery(includeActiveColumn: boolean): string {
+  const activeColumn = includeActiveColumn
+    ? "i.active AS active"
+    : "1 AS active";
+
+  return `SELECT
+              l.id AS id,
+              l.ingredient_id AS ingredient_id,
+              i.name AS ingredient_name,
+              i.unit AS ingredient_unit,
+              l.quantity AS quantity,
+              l.remaining_quantity AS remaining_quantity,
+              l.unit_cost AS unit_cost,
+              l.supplier AS supplier,
+              l.purchase_date AS purchase_date,
+              l.expiration_date AS expiration_date,
+              ${activeColumn}
+            FROM ingredient_lots AS l
+            JOIN ingredients AS i ON i.id = l.ingredient_id`;
+}
+
 export async function handlePurchases(
   request: Request,
   env: Env,
@@ -27,33 +66,39 @@ export async function handlePurchases(
         ingredientFilter = Number(rawIngredientId);
       }
 
-      const baseQuery = `SELECT
-              l.id AS id,
-              l.ingredient_id AS ingredient_id,
-              i.name AS ingredient_name,
-              i.unit AS ingredient_unit,
-              l.quantity AS quantity,
-              l.remaining_quantity AS remaining_quantity,
-              l.unit_cost AS unit_cost,
-              l.supplier AS supplier,
-              l.purchase_date AS purchase_date,
-              l.expiration_date AS expiration_date,
-              i.active AS active
-            FROM ingredient_lots AS l
-            JOIN ingredients AS i ON i.id = l.ingredient_id`;
-
       const orderClause = "ORDER BY l.purchase_date DESC, l.id DESC";
 
-      const statement =
-        ingredientFilter === null
-          ? env.viandas_pro_db.prepare(`${baseQuery} ${orderClause}`)
-          : env.viandas_pro_db
-              .prepare(
-                `${baseQuery} WHERE l.ingredient_id = ? ${orderClause}`
-              )
-              .bind(ingredientFilter);
+      const loadRows = (includeActiveColumn: boolean) => {
+        const baseQuery = buildPurchasesQuery(includeActiveColumn);
 
-      const result = await statement.all<PurchaseRow>();
+        const statement =
+          ingredientFilter === null
+            ? env.viandas_pro_db.prepare(`${baseQuery} ${orderClause}`)
+            : env.viandas_pro_db
+                .prepare(
+                  `${baseQuery} WHERE l.ingredient_id = ? ${orderClause}`
+                )
+                .bind(ingredientFilter);
+
+        return statement.all<PurchaseRow>();
+      };
+
+      let result: D1Result<PurchaseRow>;
+
+      try {
+        result = await loadRows(true);
+      } catch (error) {
+        // Esquema pendiente: se reintenta sin la columna `active` y con 1 fijo.
+        // Cualquier otro error de base se propaga para no ocultar fallas reales.
+        if (!isMissingActiveColumnError(error)) {
+          throw error;
+        }
+
+        console.warn(
+          "La columna ingredients.active no existe todavía (migración 0005 pendiente): GET /api/purchases devuelve active = true."
+        );
+        result = await loadRows(false);
+      }
 
       const purchases = result.results.map((row) => ({
         id: row.id,
