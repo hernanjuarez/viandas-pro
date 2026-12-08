@@ -2,7 +2,7 @@
 
 Sistema de gestión para un emprendimiento de viandas: ingredientes, inventario, compras, recetas, producción, ventas y resultados del negocio.
 
-> Estado: **MVP 1.0 en desarrollo (E3 cerrado en local)**. Ingredientes y recetas funcionan con validación manual aprobada; la base D1 local tiene migraciones `0001`–`0006` aplicadas y está vacía de datos comerciales. El alcance y las reglas están en [`AGENTS.md`](./AGENTS.md) (fuente de verdad).
+> Estado: **MVP 1.0 en desarrollo (E4 Producción cerrado en local)**. Ingredientes, recetas y producción funcionan con validación manual aprobada; la base D1 local tiene migraciones `0001`–`0006` aplicadas y está vacía de datos comerciales. El alcance y las reglas están en [`AGENTS.md`](./AGENTS.md) (fuente de verdad).
 
 ## Tecnologías
 
@@ -77,7 +77,7 @@ npm run build
 
 Los tests levantan el Worker en Miniflare y aplican las migraciones reales (`migrations/*.sql`):
 
-- `test/index.spec.ts`: API de ingredientes, compras y recetas (incluye E3).
+- `test/index.spec.ts`: API de ingredientes, compras, recetas (incluye E3 y reactivación) y producción (alta con FIFO, vencimiento/zona horaria, stock insuficiente y atomicidad, validaciones y listados).
 - `test/migrations.spec.ts`: esquema/migraciones, backfill, normalización de unidades y guardas.
 - `test/shared/*.spec.ts`: módulos compartidos de dinero, unidades, FIFO, costos y fechas.
 
@@ -113,8 +113,8 @@ Antes de compartir la URL, tené en cuenta que **el MVP no tiene autenticación*
 |---|---|
 | Ingredientes e inventario | Funcional (alta/edición/baja lógica/reactivación, stock físico/disponible/vencido y valorizado) |
 | Compras y costos | Funcional (compra + historial; sin edición de compras) |
-| Recetas (alta, listado, detalle, edición, baja lógica y costo por porción) | Funcional (E3 cerrado; validación manual aprobada) |
-| Producción con descuento de stock | Pendiente |
+| Recetas (alta, listado, detalle, edición, baja lógica, reactivación y costo por porción) | Funcional (E3 cerrado + reactivación; validación manual aprobada) |
+| Producción con descuento de stock | Funcional (E4 cerrado: alta, consumo FIFO, costo real, stock de viandas e historial) |
 | Ventas individuales y packs personalizados | Pendiente |
 | Descartes y pérdidas | Pendiente |
 | Dashboard con ingresos, costos y ganancias | Parcial: indicadores de stock y recetas |

@@ -1,7 +1,7 @@
 # Viandas Pro — Contexto del proyecto y reglas de desarrollo
 
 > Fuente de verdad para cualquier agente o desarrollador que trabaje en este repositorio.
-> Última actualización: 2026-12-06 (cierre de E3; migraciones 0001-0006 aplicadas en local y validación manual aprobada).
+> Última actualización: 2026-12-08 (E4 Producción cerrada; reactivación de recetas; migraciones 0001-0006 aplicadas en local).
 > Si una decisión de producto cambia, actualizar este archivo antes de programar.
 
 ---
@@ -24,7 +24,7 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 
 ## 2. Estado actual verificado
 
-> Actualizado el **2026-12-06** al cerrar **E3**. Validación manual en navegador aprobada (ingredientes, recetas, detalle, edición, cálculo de costos y desactivación). Verificación técnica: `tsc --noEmit` OK, Vitest **305/305** OK, `vite build` OK (worker y cliente). Migraciones D1 **0001–0006 aplicadas en local**; la base local está inicializada y vacía de datos comerciales (sin ingredientes ni recetas cargadas). No se recuperaron datos anteriores. Cambios de E2/E3/fixes están en el árbol de trabajo (sin commit).
+> Actualizado el **2026-12-08** al cerrar **E4** (Producción). Validación manual en navegador aprobada por el usuario (reactivar una receta, registrar una producción, descuento automático de ingredientes, aparición de viandas disponibles y registro en historial con costo y vencimiento). Verificación técnica (QA E4.4): `tsc --noEmit` OK (app y tests), Vitest **353/353** OK (9 archivos), `vite build` OK (worker y cliente), code review independiente aprobado con observaciones menores. Migraciones D1 **0001–0006 aplicadas en local**; la base local está inicializada y vacía de datos comerciales. No se recuperaron datos anteriores. Los cambios de E2/E3, reactivación de recetas y frontend de E4.3 (Producción) están en el árbol de trabajo (sin commit).
 
 ### 2.1 Lo que funciona hoy
 
@@ -32,7 +32,8 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 |---|---|---|
 | Ingredientes e inventario | API y UI funcionales | `GET/POST/PUT/DELETE /api/ingredients` (`src/server/ingredients.ts`, `ingredient.ts`, `ingredients-data.ts`); edición, baja lógica, reactivación (`active: true`) y cambio de unidad solo sin compras ni recetas; stock físico/disponible/vencido, costo promedio ponderado por `remaining_quantity`, valor de inventario y detalle de lotes (`src/App.tsx`). La UI permite editar y reactivar desde el detalle, muestra badges Activo/Inactivo y excluye inactivos de los selectores de compra y receta (N4). Las compras y las recetas nuevas ya rechazan ingredientes inactivos (N3) |
 | Compras | Funcional | Cada compra crea un lote con `remaining_quantity = quantity` y `unit_cost = total / cantidad` redondeado a 6 decimales; modal con confirmación; historial `GET /api/purchases` |
-| Recetas | Funcional (E3) | `GET/POST/PUT/DELETE /api/recipes` y `GET /api/recipes/:id` (`src/server/recipes.ts`, `src/index.ts`); listado con costo total y costo por porción, detalle con ingredientes/cantidades/equivalencias/costos, edición completa, baja lógica (`active = 0`) idempotente. Validaciones: nombre de receta duplicado (API), ingrediente repetido en receta, ingrediente inexistente/inactivo, cantidades/porciones inválidas, receta sin ingredientes. Escrituras con `batch()` |
+| Recetas | Funcional (E3) | `GET/POST/PUT/DELETE /api/recipes` y `GET /api/recipes/:id` (`src/server/recipes.ts`, `src/index.ts`); listado con costo total y costo por porción, detalle con ingredientes/cantidades/equivalencias/costos, edición completa, baja lógica (`active = 0`) idempotente. Validaciones: nombre de receta duplicado (API), ingrediente repetido en receta, ingrediente inexistente/inactivo, cantidades/porciones inválidas, receta sin ingredientes. Reactivación vía `PUT` con `{ "active": true }` (idempotente). Escrituras con `batch()` |
+| Producción | Funcional (E4) | `GET/POST /api/productions` y `GET /api/viandas` (`src/server/productions.ts`, `src/index.ts`); valida stock disponible (`409` con `details`), consume FIFO excluyendo vencidos, y escribe cabecera + descuentos + items en un único `batch()` atómico con guarda de carrera. Guarda `totalCost`/`costPerPortion` como snapshot y `expirationDate` (vida útil 5 por defecto / de la receta / elegida). `produced_at` se normaliza a UTC (ISO con zona o datetime local interpretado como hora argentina). UI: selector de recetas activas, vista previa (necesario/stock/costo/vencimiento), bloqueo por faltantes o ingredientes desactivados, confirmación, anti-doble-envío, estados de carga/vacío/error con reintento, y tablas de viandas disponibles e historial |
 | Módulos compartidos | Funcional y testeado | `src/shared/money.ts`, `units.ts`, `fifo.ts`, `costs.ts`, `dates.ts` |
 | Esquema del MVP | `0001`–`0006` aplicadas en local | Migraciones aplicadas en D1 local; base inicializada y vacía de datos comerciales. La aplicación remota no fue modificada por esta sesión |
 | Estados de carga / error | Funcional | Banner de carga, vacío y error con reintento (`src/App.tsx`) |
@@ -59,6 +60,8 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 | E3-a | Recetas sin detalle/edición/baja | `GET/PUT/DELETE /api/recipes/:id`; detalle con ingredientes/cantidades/equivalencias/costos; edición completa; baja lógica (`active=0`) idempotente | E3 |
 | E3-b | Recetas sin validaciones de duplicado/inactivos/atomicidad | Nombre duplicado en API (409), ingrediente repetido en receta (400), inexistente/inactivo/ cantidades validadas; escritura atómica con `batch()` en POST/PUT | E3 |
 | N2 | `getExpirationStatus` usaba hora local del navegador | La UI calcula “hoy” con `todayInArgentina()` (`America/Argentina/Buenos_Aires`) | E3 |
+| E4-a | Producción sin backend operativo | `POST/GET /api/productions` y `GET /api/viandas` con validación de stock, consumo FIFO (excluye vencidos), `batch()` atómico con guarda de carrera, costos snapshot, vencimiento en zona Argentina y tests E4.2 | E4 |
+| E4-b | Producción sin interfaz | Sección Producción con selección de receta activa, vista previa, bloqueo por faltantes/desactivados, confirmación, anti-doble-envío, estados de carga/vacío/error con reintento, stock de viandas e historial; tests de huecos E4.4 | E4 |
 
 ### 2.3 Pendientes conocidos
 
@@ -68,7 +71,10 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 | E12 | Baja | El aviso de duplicado de ingrediente ya existe en la API (`name_key` + 409) y la UI lo muestra; la garantía de esquema depende de 0005 aplicada (en local ya aplicada) | E2 |
 | N1 | Baja | UX de recetas: se puede mejorar la prevención de duplicados en el formulario antes de enviar y mostrar más contexto de costo en listado (el costo total/por porción ya se muestra) | E3 |
 | N6 | Baja | `POST /api/recipes` vincula líneas con `SELECT id FROM recipes ORDER BY id DESC LIMIT 1` dentro del `batch()` (bajo riesgo en D1 serializado/uso actual; menos robusto que `RETURNING`/identidad inequívoca) | E3 |
-| N7 | Baja | Falta test explícito de `PUT /api/recipes/:id` con JSON malformado → 400 (fix aplicado; suite existente no lo cubre) | E3 |
+| N7 | Resuelto | Test explícito de `PUT /api/recipes/:id` con JSON malformado → 400 agregado en `test/index.spec.ts` (describe de reactivación); verifica que la receta queda intacta. NOTA: N6 sigue pendiente | E3 |
+| N8 | Baja | Vista previa de Producción: con una receta que tuviera **dos líneas del mismo ingrediente** (solo posible en datos históricos/SQL, la API lo prohíbe), la preview puede mostrar “Alcanza” y sobrecostear; el backend igual rechaza con `409 STOCK_CHANGED`. Mejora opcional: detectar ingredientes repetidos en la preview y marcarlos | E4 |
+| N9 | Baja | `POST /api/productions` responde `500` si el `batch()` ya se confirmó pero no se pudo leer `meta.last_row_id` (riesgo muy bajo en D1); un reintento del usuario podría duplicar la producción. Mejora opcional: resolver el id por subconsulta y devolver `201` | E4 |
+| N10 | Nit | Comentario obsoleto en `src/index.ts` sobre `/api/productions` (“solo lectura en E4.1 / 405”): el `POST` ya está implementado. Corregir cuando se toque el archivo | E4 |
 
 ### 2.4 Cobertura del MVP
 
@@ -78,12 +84,12 @@ Alcance del MVP 1.0: ingredientes e inventario, compras y costos, recetas con co
 | Compras y costos | ~60 % (sin edición de compras; historial disponible) |
 | Recetas y costo por porción | ~90 % (alta, listado, detalle, edición, baja lógica, validaciones y costos; queda pulido menor de UX) |
 | Esquema de datos | Migraciones `0001`–`0006` aplicadas en local (base inicializada, vacía de datos comerciales) |
-| Producción y descuento de stock | 0 % |
+| Producción y descuento de stock | ~90 % (alta, validación de stock, FIFO, costo real, lote de viandas, stock vendible y UI; E4 cerrado; falta pulido menor N8/N9) |
 | Ventas individuales y packs | 0 % |
 | Ingresos, costos y ganancias | ~5 % (solo valor de inventario) |
 | Dashboard básico | ~40 % (4 indicadores reales de stock y recetas; faltan ingresos, costos, ganancia y producción) |
 
-**Conclusión:** la base técnica está lista y el inventario y las recetas son operables en local. Falta construir el núcleo del negocio (producción → stock de viandas → venta → resultado).
+**Conclusión:** el inventario, las recetas y la producción son operables en local. Falta construir el resto del núcleo del negocio (stock de viandas con descartes → venta → resultado).
 
 ---
 
@@ -161,6 +167,7 @@ Cada venta registra:
 - **Cambio de unidad:** la unidad de un ingrediente solo se puede cambiar si no tiene compras ni filas en `recipe_ingredients`. Si tiene cualquiera de las dos relaciones, la API responde `409` con un mensaje específico y **no modifica ningún otro campo** del mismo `PUT`.
 - **Uso de inactivos (N3):** un ingrediente desactivado no se puede comprar ni asociar a una receta nueva. Ambos casos responden `409` sin escribir: la compra no crea lote y la receta no crea cabecera ni líneas. Los datos y las cantidades se validan antes que el estado, y el mensaje de receta incluye el nombre del ingrediente. `GET` y las recetas históricas no se bloquean.
 - **UI de administración (N4):** el listado y el detalle muestran un badge Activo/Inactivo; los inactivos siguen visibles y clicables. Desde el detalle se puede editar (PUT con datos maestros, `gramsPerMl` y nutrición, sin `active`) y reactivar (`PUT { "active": true }`). Los selectores de compra y receta solo ofrecen activos y explican cuando no hay ninguno. Los inactivos quedan fuera de la alerta de stock bajo pero siguen en el total registrado.
+- **Reactivación de recetas:** una receta inactiva se reactiva con `PUT /api/recipes/:id` y `{ "active": true }`. El body mínimo es válido, la operación es idempotente y conserva ingredientes, porciones, vida útil e historial. `active: false` se rechaza con `400` (la baja sigue siendo `DELETE`) y una edición completa sin `active` conserva el estado actual; una edición completa con `active: true` también reactiva. En la UI, el botón «Reactivar receta» aparece en el detalle solo cuando la receta está inactiva; el listado muestra todas las recetas con badge Activa/Inactiva.
 
 **Regla:** nunca borrar físicamente un ingrediente o una receta que tenga compras, producciones o ventas asociadas. La UI debe explicar por qué no se puede borrar y ofrecer desactivarlo.
 
@@ -177,7 +184,7 @@ El menú tendrá únicamente:
 
 **Regla:** Proveedores, Estadísticas y Configuración quedan ocultos en 1.0. No mostrar accesos, botones ni pantallas para esos módulos.
 
-### 3.9 Decisiones técnicas confirmadas (E0–E2)
+### 3.9 Decisiones técnicas confirmadas (E0–E4)
 
 | # | Decisión |
 |---|---|
@@ -197,6 +204,8 @@ El menú tendrá únicamente:
 | D14 | La unidad es inmutable si el ingrediente tiene compras o filas en `recipe_ingredients`; sin esas relaciones, se puede cambiar. |
 | D15 | Bloquear compras y recetas nuevas con ingredientes inactivos se implementó como N3: `409`, sin escrituras, validando datos y cantidades antes del estado; el mensaje de receta incluye el nombre. |
 | D16 | N4: badge Activo/Inactivo junto al nombre; Editar y Reactivar viven en el detalle, no por fila; no se agrega botón de baja; la edición no envía `active` y la reactivación usa solo `{ "active": true }`; los inactivos se excluyen de selectores y de la alerta de stock bajo, pero se mantienen en el total registrado. |
+| D17 | Reactivación de recetas simétrica a D11–D13: `PUT /api/recipes/:id` con `{ "active": true }` mínimo e idempotente que conserva ingredientes/porciones/vida útil; `active: false` se rechaza con `400` (baja por `DELETE`); edición completa sin `active` conserva el estado. La acción vive en el detalle de la receta, no por fila. |
+| D18 | Producción (E4): `POST /api/productions` valida forma → receta existe (404) → receta inactiva (409) → porciones → receta vacía → ingrediente inexistente (400) → ingrediente inactivo (409 con nombre) → cantidades → stock (409 con `details`); consume FIFO excluyendo vencidos (D4: vence hoy sirve) y escribe cabecera + descuentos + items en un único `batch()` atómico con guarda de carrera (`STOCK_CHANGED`). `produced_at` se normaliza a UTC (ISO con zona o datetime local = hora argentina) y `expiration_date` = fecha local AR + vida útil (5 por defecto / de la receta / elegida). `totalCost`/`costPerPortion` son snapshot y no se recalculan. `GET /api/viandas` lista solo `remaining_portions > 0` y no vencidas, FIFO `produced_at ASC, id ASC`. |
 
 ---
 
@@ -357,7 +366,7 @@ El menú tendrá únicamente:
 | `GET /api/recipes` | Listado con costo por porción y disponibilidad |
 | `GET /api/recipes/:id` | Detalle: ingredientes, costo, producciones |
 | `POST /api/recipes` | Alta |
-| `PUT /api/recipes/:id` | Edición |
+| `PUT /api/recipes/:id` | Edición y reactivación (`{ "active": true }`, idempotente) |
 | `DELETE /api/recipes/:id` | Baja lógica |
 | `GET /api/productions` | Historial de producciones |
 | `POST /api/productions` | Producir: valida stock, consume FIFO, crea lote de viandas |
@@ -434,13 +443,13 @@ Reglas de UI:
 | E1 | Esquema y migración `0004`, normalización de unidades, módulos compartidos de costos/FIFO | E0 | ✅ Cerrada |
 | E2 | Cierre de ingredientes y compras: edición, baja lógica, reactivación, cambio de unidad, historial y consistencia de vencidos | E1 | ✅ Cerrada (código + migraciones 0005/0006 aplicadas en local + validación manual) |
 | E3 | Cierre de recetas: listado, detalle, costo por porción correcto, edición | E2 | ✅ Cerrada (validación manual y técnica aprobada) |
-| E4 | Producción: validación de stock, consumo FIFO, costo real, lote de viandas | E3 | Pendiente |
+| E4 | Producción: validación de stock, consumo FIFO, costo real, lote de viandas | E3 | ✅ Cerrada (QA E4.4: `tsc` OK, Vitest 353/353, build OK, code review aprobado; validación manual del usuario) |
 | E5 | Stock de viandas y descartes con historial y pérdidas | E4 | Pendiente |
 | E6 | Ventas individuales y packs personalizados con costo snapshot y ganancia | E5 | Pendiente |
 | E7 | Dashboard real y estadísticas básicas del período | E6 | Pendiente |
 | E8 | Refactor de UI, QA integral, datos demo, documentación y deploy | E7 | Pendiente |
 
-> **Estado de E2/E3 (2026-12-06):** E2 y E3 cerradas con validación manual aprobada. Migraciones `0001`–`0006` aplicadas en D1 local (autorizado). La base local quedó inicializada y vacía de datos comerciales; no se recuperaron datos anteriores. Pendientes no bloqueantes: N1 (pulido UX recetas), N6 (robustez de vínculo de líneas en POST receta), N7 (test JSON inválido en PUT receta). No avanzar a E4 sin autorización explícita.
+> **Estado de E2/E3/E4 (2026-12-08):** E2, E3 y E4 cerradas con validación manual aprobada. Migraciones `0001`–`0006` aplicadas en D1 local (autorizado). La base local quedó inicializada y vacía de datos comerciales; no se recuperaron datos anteriores. Pendientes no bloqueantes: N1 (pulido UX recetas), N6 (robustez de vínculo de líneas en POST receta), N8/N9/N10 (pulido menor de Producción). No avanzar a E5 sin autorización explícita.
 
 ---
 

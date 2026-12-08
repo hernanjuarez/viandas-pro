@@ -19,14 +19,28 @@ import {
 } from "lucide-react";
 
 import {
+  computeProductionCost,
   computeRecipeCost,
   inventoryValue,
+  requiredIngredientQuantity,
   weightedAverageUnitCost,
   type AverageCostLot,
   type RecipeCostItem,
 } from "./shared/costs";
-import { sumRemaining, type FifoStockEntry } from "./shared/fifo";
-import { todayInArgentina } from "./shared/dates";
+import {
+  allocateFifo,
+  sumRemaining,
+  sumRemainingAvailable,
+  type FifoConsumption,
+  type FifoStockEntry,
+} from "./shared/fifo";
+import {
+  APP_TIME_ZONE,
+  addDaysToDate,
+  formatDateAr,
+  formatDateTimeAr,
+  todayInArgentina,
+} from "./shared/dates";
 import { formatMoney, sumMoney } from "./shared/money";
 import {
   fromInventoryQuantity,
@@ -41,7 +55,7 @@ const menuItems = [
   { label: "Dashboard", icon: LayoutDashboard, available: true },
   { label: "Ingredientes", icon: Package, available: true },
   { label: "Recetas", icon: ChefHat, available: true },
-  { label: "Producción", icon: ClipboardList, available: false },
+  { label: "Producción", icon: ClipboardList, available: true },
   { label: "Ventas", icon: ShoppingCart, available: false },
   { label: "Descartes", icon: Trash2, available: false },
 ];
@@ -123,6 +137,77 @@ type RecipeDetail = {
   costCalculable: boolean;
 };
 
+/** Producción registrada (GET/POST /api/productions). */
+type Production = {
+  id: number;
+  recipeId: number;
+  recipeName: string;
+  portions: number;
+  remainingPortions: number;
+  /** Timestamp ISO 8601 UTC. */
+  producedAt: string;
+  /** Fecha local de vencimiento, `YYYY-MM-DD`. */
+  expirationDate: string;
+  totalCost: number;
+  costPerPortion: number;
+  notes: string | null;
+};
+
+/** Porciones vendibles de una producción (GET /api/viandas). */
+type ViandaStock = {
+  id: number;
+  recipeId: number;
+  recipeName: string;
+  remainingPortions: number;
+  producedAt: string;
+  expirationDate: string;
+  costPerPortion: number;
+};
+
+/** Datos que devuelve el backend cuando falta stock de uno o más ingredientes. */
+type StockShortageDetail = {
+  ingredientId: number;
+  ingredientName: string;
+  required: number;
+  available: number;
+  missing: number;
+};
+
+type ProductionFormState = {
+  recipeId: string;
+  portions: string;
+  /** Valor de un `<input type="datetime-local">`: `YYYY-MM-DDTHH:mm`. */
+  producedAt: string;
+  shelfLifeDays: string;
+  notes: string;
+};
+
+type ProductionPreviewRow = {
+  ingredientId: number;
+  name: string;
+  unit: string;
+  required: number;
+  available: number;
+  missing: number;
+  inactive: boolean;
+  tooSmall: boolean;
+  unknownIngredient: boolean;
+};
+
+type ProductionPreview = {
+  recipe: Recipe;
+  portions: number;
+  shelfLifeDays: number;
+  /** Fecha `YYYY-MM-DD` estimada en el cliente; la real la define el backend. */
+  expirationDate: string | null;
+  rows: ProductionPreviewRow[];
+  shortages: ProductionPreviewRow[];
+  inactiveIngredients: string[];
+  hasIssues: boolean;
+  /** Costo FIFO estimado; `null` si no se puede calcular con los datos actuales. */
+  cost: { totalCost: number; costPerPortion: number } | null;
+};
+
 /** Cantidad legible en es-AR: hasta 3 decimales, sin ceros de más. */
 const formatQuantity = (value: number) =>
   value.toLocaleString("es-AR", { maximumFractionDigits: 3 });
@@ -156,6 +241,131 @@ const toCostLots = (ingredient: Ingredient): AverageCostLot[] =>
     remaining: getRemaining(lot),
     unitCost: lot.unitCost,
   }));
+
+/**
+ * Valor para un `<input type="datetime-local">` con la fecha y hora actuales en
+ * Argentina. El backend interpreta un valor sin zona como hora argentina.
+ */
+const nowInArgentinaForInput = (): string => {
+  const parts: Record<string, string> = {};
+
+  for (const part of new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date())) {
+    if (part.type !== "literal") {
+      parts[part.type] = part.value;
+    }
+  }
+
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+};
+
+const emptyProductionForm = (): ProductionFormState => ({
+  recipeId: "",
+  portions: "",
+  producedAt: nowInArgentinaForInput(),
+  shelfLifeDays: "",
+  notes: "",
+});
+
+/** Fecha y hora del input mostrada como "08/12/2026 14:35". */
+const formatProductionInput = (value: string): string => {
+  const [datePart, timePart = ""] = value.split("T");
+  const [year, month, day] = datePart.split("-");
+
+  if (!year || !month || !day) return value;
+
+  return `${day}/${month}/${year} ${timePart}`.trim();
+};
+
+/** Fecha y hora legible a partir de un timestamp ISO UTC. */
+const formatProductionDateTime = (iso: string): string => {
+  try {
+    return formatDateTimeAr(iso);
+  } catch {
+    return iso;
+  }
+};
+
+/** Fecha legible `YYYY-MM-DD`; si el dato viene mal, no rompe la pantalla. */
+const formatProductionDate = (date: string): string => {
+  try {
+    return formatDateAr(date);
+  } catch {
+    return date;
+  }
+};
+
+/** Suma días sin romper la vista previa si la fecha del input todavía no es válida. */
+const safeAddDays = (date: string, days: number): string | null => {
+  try {
+    return addDaysToDate(date, days);
+  } catch {
+    return null;
+  }
+};
+
+/** Valida los faltantes que devuelve el backend antes de mostrarlos. */
+const toStockShortageDetails = (value: unknown): StockShortageDetail[] => {
+  if (!Array.isArray(value)) return [];
+
+  const details: StockShortageDetail[] = [];
+
+  for (const item of value) {
+    if (item === null || typeof item !== "object") continue;
+
+    const raw = item as Record<string, unknown>;
+    const ingredientId = Number(raw.ingredientId);
+    const required = Number(raw.required);
+    const available = Number(raw.available);
+    const missing = Number(raw.missing);
+    const ingredientName =
+      typeof raw.ingredientName === "string" ? raw.ingredientName : "";
+
+    if (
+      !Number.isFinite(ingredientId) ||
+      !Number.isFinite(required) ||
+      !Number.isFinite(available) ||
+      !Number.isFinite(missing)
+    ) {
+      continue;
+    }
+
+    details.push({
+      ingredientId,
+      ingredientName,
+      required,
+      available,
+      missing,
+    });
+  }
+
+  return details;
+};
+
+/** Lee el error del backend en español y, si vienen, los faltantes de stock. */
+const readErrorBody = async (
+  response: Response,
+  fallback: string
+): Promise<{ message: string; details: StockShortageDetail[] }> => {
+  try {
+    const data = (await response.json()) as { error?: unknown; details?: unknown };
+    const message =
+      typeof data.error === "string" && data.error.trim() !== ""
+        ? data.error
+        : fallback;
+
+    return { message, details: toStockShortageDetails(data.details) };
+  } catch {
+    return { message: fallback, details: [] };
+  }
+};
 
 const emptyForm = {
   name: "",
@@ -226,7 +436,28 @@ function App() {
     null
   );
   const [deactivatingRecipe, setDeactivatingRecipe] = useState(false);
+  const [reactivatingRecipe, setReactivatingRecipe] = useState(false);
   const recipeDetailRequestRef = useRef(0);
+
+  // Producción: historial, stock vendible y formulario de alta.
+  const [productions, setProductions] = useState<Production[]>([]);
+  const [viandas, setViandas] = useState<ViandaStock[]>([]);
+  const [productionsLoading, setProductionsLoading] = useState(false);
+  const [viandasLoading, setViandasLoading] = useState(false);
+  const [productionsError, setProductionsError] = useState<string | null>(null);
+  const [viandasError, setViandasError] = useState<string | null>(null);
+  const [productionForm, setProductionForm] = useState<ProductionFormState>(
+    emptyProductionForm
+  );
+  const [productionFormError, setProductionFormError] = useState<string | null>(
+    null
+  );
+  const [productionSuccess, setProductionSuccess] = useState<string | null>(
+    null
+  );
+  const [savingProduction, setSavingProduction] = useState(false);
+  // Evita un segundo envío antes de que React deshabilite el botón.
+  const productionSubmitRef = useRef(false);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -297,6 +528,62 @@ function App() {
     return data;
   }, []);
 
+  /** Historial de producciones, de la más reciente a la más antigua. */
+  const loadProductions = useCallback(async () => {
+    setProductionsLoading(true);
+    setProductionsError(null);
+
+    try {
+      const response = await fetch("/api/productions");
+
+      if (!response.ok) {
+        const { message } = await readErrorBody(
+          response,
+          "No se pudo cargar el historial de producciones."
+        );
+        throw new Error(message);
+      }
+
+      setProductions((await response.json()) as Production[]);
+    } catch (error) {
+      setProductionsError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el historial de producciones."
+      );
+    } finally {
+      setProductionsLoading(false);
+    }
+  }, []);
+
+  /** Stock vendible: porciones restantes de producciones no vencidas. */
+  const loadViandas = useCallback(async () => {
+    setViandasLoading(true);
+    setViandasError(null);
+
+    try {
+      const response = await fetch("/api/viandas");
+
+      if (!response.ok) {
+        const { message } = await readErrorBody(
+          response,
+          "No se pudo cargar el stock de viandas."
+        );
+        throw new Error(message);
+      }
+
+      setViandas((await response.json()) as ViandaStock[]);
+    } catch (error) {
+      setViandasError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el stock de viandas."
+      );
+    } finally {
+      setViandasLoading(false);
+    }
+  }, []);
+
   /**
    * Carga el detalle de una receta. Se guarda el número de pedido para que una
    * respuesta vieja no pise el detalle de la receta que se abrió después.
@@ -353,6 +640,27 @@ function App() {
   expirationDate: "",
 });
   const [activeSection, setActiveSection] = useState("Dashboard");
+
+  // Al entrar a Producción se refresca el stock y el historial. También se
+  // recargan los ingredientes porque el stock pudo cambiar en otra pantalla.
+  useEffect(() => {
+    if (activeSection !== "Producción") return;
+
+    void loadProductions();
+    void loadViandas();
+    void reloadIngredients().catch(() => {
+      // Si falla, el stock que ya está en pantalla sigue sirviendo de referencia.
+    });
+    void reloadRecipes().catch(() => {
+      // Si falla, se sigue usando el listado de recetas ya cargado.
+    });
+  }, [
+    activeSection,
+    loadProductions,
+    loadViandas,
+    reloadIngredients,
+    reloadRecipes,
+  ]);
 
   const [formData, setFormData] = useState(emptyForm);
   const [formError, setFormError] = useState<string | null>(null);
@@ -1110,6 +1418,45 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
   };
 
   /**
+   * Reactivación: la receta vuelve a estar disponible para producir. Envía
+   * solo `{ active: true }` y el backend conserva ingredientes, costos e
+   * historial.
+   */
+  const handleReactivateRecipe = async () => {
+    if (!recipeDetail || recipeDetail.active) return;
+
+    setReactivatingRecipe(true);
+    setRecipeActionError(null);
+
+    try {
+      const response = await fetch(`/api/recipes/${recipeDetail.id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ active: true }),
+      });
+
+      if (!response.ok) {
+        const errorData = (await response
+          .json()
+          .catch(() => null)) as { error?: string } | null;
+        throw new Error(errorData?.error || "No se pudo reactivar la receta.");
+      }
+
+      await reloadRecipes();
+      await loadRecipeDetail(recipeDetail.id);
+      alert("Receta reactivada correctamente.");
+    } catch (error) {
+      setRecipeActionError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo reactivar la receta."
+      );
+    } finally {
+      setReactivatingRecipe(false);
+    }
+  };
+
+  /**
    * Vista previa del costo de la receta que se está cargando.
    * Usa las mismas funciones que el servidor, así la pantalla y los datos
    * guardados no pueden decir cosas distintas. Si una cantidad no se puede
@@ -1206,6 +1553,334 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
             );
           })
           .map((item) => item.ingredientName);
+
+  /* =================================
+     PRODUCCIÓN
+  ================================= */
+
+  const activeRecipes = recipes.filter((recipe) => recipe.active);
+
+  const selectedProductionRecipe =
+    activeRecipes.find(
+      (recipe) => String(recipe.id) === productionForm.recipeId
+    ) ?? null;
+
+  /**
+   * Vista previa de la producción: cantidades necesarias, stock disponible y
+   * costo FIFO estimado. Usa los mismos módulos compartidos que el backend para
+   * no prometer en pantalla algo distinto de lo que se guarda.
+   */
+  const productionPreview: ProductionPreview | null = (() => {
+    if (!selectedProductionRecipe) return null;
+
+    const recipe = selectedProductionRecipe;
+    const portions = Number(productionForm.portions);
+
+    if (!Number.isInteger(portions) || portions <= 0) {
+      return null;
+    }
+
+    const today = todayInArgentina();
+    const rows: ProductionPreviewRow[] = [];
+    const shortages: ProductionPreviewRow[] = [];
+    const inactiveIngredients: string[] = [];
+    const consumed: FifoConsumption[] = [];
+    let hasIssues = recipe.ingredients.length === 0;
+
+    for (const item of recipe.ingredients) {
+      const ingredient = ingredients.find(
+        (current) => current.id === item.ingredientId
+      );
+
+      if (!ingredient) {
+        hasIssues = true;
+        rows.push({
+          ingredientId: item.ingredientId,
+          name: `Ingrediente sin datos (#${item.ingredientId})`,
+          unit: "",
+          required: 0,
+          available: 0,
+          missing: 0,
+          inactive: false,
+          tooSmall: false,
+          unknownIngredient: true,
+        });
+        continue;
+      }
+
+      let required = 0;
+      let tooSmall = false;
+
+      try {
+        required = requiredIngredientQuantity(
+          item.quantity,
+          recipe.portions,
+          portions
+        );
+        tooSmall = required <= 0;
+      } catch {
+        tooSmall = true;
+      }
+
+      const entries = toStockEntries(ingredient);
+      const available = sumRemainingAvailable(entries, today);
+      let missing = 0;
+
+      if (!tooSmall) {
+        try {
+          const allocation = allocateFifo(entries, required, today);
+
+          if (allocation.ok) {
+            consumed.push(...allocation.consumed);
+          } else {
+            missing = allocation.missing;
+          }
+        } catch {
+          tooSmall = true;
+        }
+      }
+
+      const inactive = !ingredient.active;
+      const row: ProductionPreviewRow = {
+        ingredientId: ingredient.id,
+        name: ingredient.name,
+        unit: ingredient.unit,
+        required,
+        available,
+        missing,
+        inactive,
+        tooSmall,
+        unknownIngredient: false,
+      };
+
+      rows.push(row);
+
+      if (missing > 0 || tooSmall || inactive) {
+        hasIssues = true;
+      }
+
+      if (missing > 0) {
+        shortages.push(row);
+      }
+
+      if (inactive) {
+        inactiveIngredients.push(ingredient.name);
+      }
+    }
+
+    const shelfLifeDays = Number(productionForm.shelfLifeDays);
+    const expirationDate =
+      Number.isInteger(shelfLifeDays) &&
+      shelfLifeDays > 0 &&
+      productionForm.producedAt.length >= 10
+        ? safeAddDays(productionForm.producedAt.slice(0, 10), shelfLifeDays)
+        : null;
+
+    let cost: ProductionPreview["cost"] = null;
+
+    if (!hasIssues && consumed.length > 0) {
+      try {
+        cost = computeProductionCost(consumed, portions);
+      } catch {
+        cost = null;
+      }
+    }
+
+    return {
+      recipe,
+      portions,
+      shelfLifeDays,
+      expirationDate,
+      rows,
+      shortages,
+      inactiveIngredients,
+      hasIssues,
+      cost,
+    };
+  })();
+
+  const refreshProductionData = async () => {
+    await Promise.allSettled([
+      loadProductions(),
+      loadViandas(),
+      reloadIngredients(),
+      reloadRecipes(),
+    ]);
+  };
+
+  const handleSelectProductionRecipe = (value: string) => {
+    const recipe =
+      activeRecipes.find((current) => String(current.id) === value) ?? null;
+
+    setProductionForm((current) => ({
+      ...current,
+      recipeId: value,
+      // La vida útil arranca con la de la receta y se puede cambiar acá.
+      shelfLifeDays: recipe ? String(recipe.defaultShelfLifeDays) : "",
+    }));
+    setProductionFormError(null);
+    setProductionSuccess(null);
+  };
+
+  const handleSubmitProduction = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+
+    if (savingProduction || productionSubmitRef.current) return;
+
+    setProductionFormError(null);
+    setProductionSuccess(null);
+
+    const recipe = selectedProductionRecipe;
+
+    if (!recipe) {
+      setProductionFormError("Elegí una receta activa para producir.");
+      return;
+    }
+
+    const portions = Number(productionForm.portions);
+
+    if (!Number.isInteger(portions) || portions <= 0) {
+      setProductionFormError(
+        "La cantidad de viandas tiene que ser un número entero mayor que cero."
+      );
+      return;
+    }
+
+    const shelfLifeDays = Number(productionForm.shelfLifeDays);
+
+    if (!Number.isInteger(shelfLifeDays) || shelfLifeDays <= 0) {
+      setProductionFormError(
+        "La vida útil tiene que ser un número entero de días mayor que cero."
+      );
+      return;
+    }
+
+    if (!productionForm.producedAt) {
+      setProductionFormError("Indicá la fecha y hora de producción.");
+      return;
+    }
+
+    if (!productionPreview) {
+      setProductionFormError(
+        "Revisá la receta y la cantidad antes de confirmar la producción."
+      );
+      return;
+    }
+
+    if (productionPreview.hasIssues) {
+      setProductionFormError(
+        "No se puede confirmar: revisá los faltantes de stock o los ingredientes desactivados."
+      );
+      return;
+    }
+
+    const expirationText = productionPreview.expirationDate
+      ? formatProductionDate(productionPreview.expirationDate)
+      : "a confirmar al guardar";
+
+    const costText = productionPreview.cost
+      ? `Costo estimado: $${formatMoney(
+          productionPreview.cost.totalCost
+        )} ($${formatMoney(
+          productionPreview.cost.costPerPortion
+        )} por vianda)\n`
+      : "";
+
+    const confirmed = window.confirm(
+      `Vas a registrar esta producción:\n\n` +
+        `Receta: ${recipe.name}\n` +
+        `Cantidad: ${portions} ${portions === 1 ? "vianda" : "viandas"}\n` +
+        `Fecha y hora: ${formatProductionInput(productionForm.producedAt)}\n` +
+        `Vencimiento estimado: ${expirationText}\n` +
+        costText +
+        `\nSe van a descontar los ingredientes del stock. ¿Confirmás?`
+    );
+
+    if (!confirmed) return;
+
+    productionSubmitRef.current = true;
+    setSavingProduction(true);
+
+    try {
+      const response = await fetch("/api/productions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          recipeId: recipe.id,
+          portions,
+          producedAt: productionForm.producedAt,
+          shelfLifeDays,
+          notes: productionForm.notes.trim(),
+        }),
+      });
+
+      if (!response.ok) {
+        const { message, details } = await readErrorBody(
+          response,
+          "No se pudo registrar la producción."
+        );
+
+        const shortfallText = details
+          .map((detail) => {
+            const ingredient = ingredients.find(
+              (current) => current.id === detail.ingredientId
+            );
+            const unit = ingredient ? ` ${ingredient.unit}` : "";
+
+            return `${detail.ingredientName}: faltan ${formatQuantity(
+              detail.missing
+            )}${unit} (hay ${formatQuantity(
+              detail.available
+            )}${unit})`;
+          })
+          .join("; ");
+
+        throw new Error(
+          shortfallText ? `${message} Faltantes: ${shortfallText}.` : message
+        );
+      }
+
+      const data = (await response.json()) as {
+        message?: string;
+        production?: Production;
+      };
+
+      const saved = data.production;
+
+      if (saved) {
+        setProductionSuccess(
+          `Producción registrada: ${saved.portions} ${
+            saved.portions === 1 ? "vianda" : "viandas"
+          } de ${saved.recipeName}. ${
+            saved.portions === 1 ? "Vence" : "Vencen"
+          } el ${formatProductionDate(saved.expirationDate)}.`
+        );
+      } else {
+        setProductionSuccess(
+          data.message || "Producción registrada correctamente."
+        );
+      }
+
+      setProductionForm(emptyProductionForm());
+
+      // El stock cambió: se refrescan ingredientes, historial y viandas.
+      await Promise.allSettled([
+        loadProductions(),
+        loadViandas(),
+        reloadIngredients(),
+        reloadRecipes(),
+      ]);
+    } catch (error) {
+      setProductionFormError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar la producción."
+      );
+    } finally {
+      productionSubmitRef.current = false;
+      setSavingProduction(false);
+    }
+  };
 
   return (
     <div className="app-layout">
@@ -1318,7 +1993,7 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
                   <span>VIANDAS PRO</span>
                   <h2>Todo tu negocio, en un solo lugar.</h2>
                   <p>
-                    Gestioná ingredientes, recetas y compras desde una única
+                    Gestioná ingredientes, recetas y producción desde una única
                     plataforma.
                   </p>
                 </div>
@@ -1661,6 +2336,547 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
             </>
           )}
 
+          {activeSection === "Producción" && (
+            <>
+              <div className="section-heading">
+                <div>
+                  <h2>Producción</h2>
+                  <span>
+                    Registrá lo que cocinaste: los ingredientes se descuentan
+                    solos y las viandas quedan disponibles para vender.
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => void refreshProductionData()}
+                  disabled={productionsLoading || viandasLoading}
+                >
+                  {productionsLoading || viandasLoading
+                    ? "Actualizando..."
+                    : "Actualizar"}
+                </button>
+              </div>
+
+              {productionSuccess && (
+                <div className="status-banner success" role="status">
+                  <div>
+                    <strong>¡Listo!</strong>
+                    <p>{productionSuccess}</p>
+                  </div>
+                </div>
+              )}
+
+              <div className="production-card">
+                <h3>Nueva producción</h3>
+
+                {activeRecipes.length === 0 ? (
+                  <div className="expiry-empty">
+                    <div className="expiry-empty-icon">🍲</div>
+                    <h3>No hay recetas activas para producir</h3>
+                    <p>
+                      Creá una receta nueva o reactivá una existente desde la
+                      sección Recetas para poder registrar producciones.
+                    </p>
+                  </div>
+                ) : (
+                  <form
+                    className="ingredient-form"
+                    onSubmit={handleSubmitProduction}
+                  >
+                    {productionFormError && (
+                      <div className="form-error-banner" role="alert">
+                        {productionFormError}
+                      </div>
+                    )}
+
+                    <div className="form-grid">
+                      <div>
+                        <label htmlFor="production-recipe">Receta</label>
+                        <select
+                          id="production-recipe"
+                          value={productionForm.recipeId}
+                          onChange={(e) =>
+                            handleSelectProductionRecipe(e.target.value)
+                          }
+                          required
+                        >
+                          <option value="" disabled>
+                            Elegí una receta
+                          </option>
+                          {activeRecipes.map((recipe) => (
+                            <option key={recipe.id} value={recipe.id}>
+                              {recipe.name} — rinde {recipe.portions}{" "}
+                              {recipe.portions === 1 ? "vianda" : "viandas"}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div>
+                        <label htmlFor="production-portions">
+                          Cantidad de viandas a producir
+                        </label>
+                        <input
+                          id="production-portions"
+                          type="number"
+                          min="1"
+                          step="1"
+                          placeholder={
+                            selectedProductionRecipe
+                              ? `Ej: ${selectedProductionRecipe.portions}`
+                              : "Ej: 10"
+                          }
+                          value={productionForm.portions}
+                          onChange={(e) => {
+                            setProductionForm({
+                              ...productionForm,
+                              portions: e.target.value,
+                            });
+                            setProductionFormError(null);
+                            setProductionSuccess(null);
+                          }}
+                          required
+                        />
+                        {selectedProductionRecipe && (
+                          <small className="form-hint">
+                            Esta receta rinde{" "}
+                            {selectedProductionRecipe.portions}{" "}
+                            {selectedProductionRecipe.portions === 1
+                              ? "vianda"
+                              : "viandas"}
+                            . Podés producir más o menos cantidad.
+                          </small>
+                        )}
+                      </div>
+
+                      <div>
+                        <label htmlFor="production-produced-at">
+                          Fecha y hora de producción
+                        </label>
+                        <input
+                          id="production-produced-at"
+                          type="datetime-local"
+                          value={productionForm.producedAt}
+                          onChange={(e) => {
+                            setProductionForm({
+                              ...productionForm,
+                              producedAt: e.target.value,
+                            });
+                            setProductionSuccess(null);
+                          }}
+                          required
+                        />
+                      </div>
+
+                      <div>
+                        <label htmlFor="production-shelf-life">
+                          Vida útil (días)
+                        </label>
+                        <input
+                          id="production-shelf-life"
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={productionForm.shelfLifeDays}
+                          onChange={(e) => {
+                            setProductionForm({
+                              ...productionForm,
+                              shelfLifeDays: e.target.value,
+                            });
+                            setProductionFormError(null);
+                            setProductionSuccess(null);
+                          }}
+                          required
+                        />
+                        <small className="form-hint">
+                          El vencimiento se calcula desde la fecha de
+                          producción. Viene con la vida útil de la receta y lo
+                          podés cambiar.
+                        </small>
+                      </div>
+                    </div>
+
+                    <label htmlFor="production-notes">Notas (opcional)</label>
+                    <input
+                      id="production-notes"
+                      type="text"
+                      placeholder="Ej: para el pedido de Juan"
+                      value={productionForm.notes}
+                      onChange={(e) =>
+                        setProductionForm({
+                          ...productionForm,
+                          notes: e.target.value,
+                        })
+                      }
+                    />
+
+                    <div className="production-preview">
+                      <h3>Vista previa</h3>
+
+                      {!selectedProductionRecipe ? (
+                        <p className="table-note">
+                          Elegí una receta para ver los ingredientes, el stock
+                          disponible y el costo estimado.
+                        </p>
+                      ) : !productionPreview ? (
+                        <p className="table-note">
+                          Escribí la cantidad de viandas, un número entero mayor
+                          que cero, para ver la vista previa.
+                        </p>
+                      ) : (
+                        <>
+                          <div className="production-summary">
+                            <div>
+                              <span>Receta</span>
+                              <strong>{productionPreview.recipe.name}</strong>
+                            </div>
+                            <div>
+                              <span>Cantidad</span>
+                              <strong>
+                                {productionPreview.portions}{" "}
+                                {productionPreview.portions === 1
+                                  ? "vianda"
+                                  : "viandas"}
+                              </strong>
+                            </div>
+                            <div>
+                              <span>Vencimiento estimado</span>
+                              <strong>
+                                {productionPreview.expirationDate
+                                  ? formatProductionDate(
+                                      productionPreview.expirationDate
+                                    )
+                                  : "—"}
+                              </strong>
+                            </div>
+                          </div>
+
+                          {productionPreview.expirationDate === null && (
+                            <p className="table-note">
+                              Revisá la fecha de producción y la vida útil para
+                              calcular el vencimiento.
+                            </p>
+                          )}
+
+                          {productionPreview.recipe.ingredients.length ===
+                            0 && (
+                            <p className="form-error">
+                              Esta receta no tiene ingredientes. Editala antes
+                              de producir.
+                            </p>
+                          )}
+
+                          {productionPreview.inactiveIngredients.length >
+                            0 && (
+                            <p className="form-error">
+                              Ingredientes desactivados:{" "}
+                              {productionPreview.inactiveIngredients.join(", ")}
+                              . Reactivalos desde Ingredientes antes de
+                              producir.
+                            </p>
+                          )}
+
+                          {productionPreview.rows.length > 0 && (
+                            <div className="inventory-table-container">
+                              <table className="inventory-table">
+                                <thead>
+                                  <tr>
+                                    <th>Ingrediente</th>
+                                    <th>Necesitás</th>
+                                    <th>Stock disponible</th>
+                                    <th>Estado</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {productionPreview.rows.map((row) => (
+                                    <tr key={row.ingredientId}>
+                                      <td>{row.name}</td>
+                                      <td>
+                                        {row.unknownIngredient
+                                          ? "—"
+                                          : `${formatQuantity(row.required)} ${
+                                              row.unit
+                                            }`}
+                                      </td>
+                                      <td>
+                                        {row.unknownIngredient
+                                          ? "—"
+                                          : `${formatQuantity(row.available)} ${
+                                              row.unit
+                                            }`}
+                                      </td>
+                                      <td>
+                                        {row.unknownIngredient ? (
+                                          <span className="production-missing">
+                                            Falta el dato del ingrediente
+                                          </span>
+                                        ) : row.inactive ? (
+                                          <span className="production-missing">
+                                            Desactivado
+                                          </span>
+                                        ) : row.tooSmall ? (
+                                          <span className="production-missing">
+                                            Cantidad demasiado chica
+                                          </span>
+                                        ) : row.missing > 0 ? (
+                                          <span className="production-missing">
+                                            Faltan{" "}
+                                            {formatQuantity(row.missing)}{" "}
+                                            {row.unit}
+                                          </span>
+                                        ) : (
+                                          <span className="production-enough">
+                                            Alcanza
+                                          </span>
+                                        )}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+
+                          {productionPreview.hasIssues ? (
+                            <p className="table-note">
+                              No vas a poder confirmar hasta resolver los
+                              faltantes o reactivar los ingredientes. Registrá
+                              una compra o producí una cantidad menor.
+                            </p>
+                          ) : (
+                            <div className="recipe-cost-summary">
+                              <h3>Costo estimado de esta producción</h3>
+
+                              {productionPreview.cost ? (
+                                <>
+                                  <p>
+                                    Costo total:
+                                    <strong>
+                                      $
+                                      {formatMoney(
+                                        productionPreview.cost.totalCost
+                                      )}
+                                    </strong>
+                                  </p>
+                                  <p>
+                                    Costo por vianda:
+                                    <strong>
+                                      $
+                                      {formatMoney(
+                                        productionPreview.cost.costPerPortion
+                                      )}
+                                    </strong>
+                                  </p>
+                                </>
+                              ) : (
+                                <p className="form-error">
+                                  No se pudo calcular el costo con los datos
+                                  actuales.
+                                </p>
+                              )}
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+
+                    <div className="form-actions">
+                      <button
+                        type="button"
+                        className="secondary-button"
+                        onClick={() => {
+                          setProductionForm(emptyProductionForm());
+                          setProductionFormError(null);
+                          setProductionSuccess(null);
+                        }}
+                        disabled={savingProduction}
+                      >
+                        Limpiar
+                      </button>
+
+                      <button
+                        type="submit"
+                        className="primary-button"
+                        disabled={
+                          savingProduction ||
+                          !productionPreview ||
+                          productionPreview.hasIssues ||
+                          productionPreview.expirationDate === null
+                        }
+                      >
+                        {savingProduction
+                          ? "Registrando..."
+                          : "Registrar producción"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </div>
+
+              <div className="section-heading">
+                <div>
+                  <h2>Viandas disponibles</h2>
+                  <span>
+                    Stock listo para vender, de lo más antiguo a lo más nuevo.
+                  </span>
+                </div>
+              </div>
+
+              {viandasLoading && viandas.length === 0 && !viandasError && (
+                <div className="status-banner" role="status">
+                  Cargando el stock de viandas…
+                </div>
+              )}
+
+              {viandasError && (
+                <div className="status-banner error" role="alert">
+                  <div>
+                    <strong>No pudimos cargar el stock de viandas.</strong>
+                    <p>{viandasError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => void loadViandas()}
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              )}
+
+              {!viandasLoading && !viandasError && viandas.length === 0 && (
+                <div className="expiry-empty">
+                  <div className="expiry-empty-icon">🍱</div>
+                  <h3>Todavía no hay viandas disponibles</h3>
+                  <p>
+                    Cuando registres una producción, las viandas van a aparecer
+                    acá listas para vender.
+                  </p>
+                </div>
+              )}
+
+              {!viandasError && viandas.length > 0 && (
+                <div className="inventory-table-container">
+                  <table className="inventory-table">
+                    <thead>
+                      <tr>
+                        <th>Receta</th>
+                        <th>Viandas disponibles</th>
+                        <th>Producidas</th>
+                        <th>Vencen</th>
+                        <th>Costo por vianda</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {viandas.map((vianda) => (
+                        <tr key={vianda.id}>
+                          <td>{vianda.recipeName}</td>
+                          <td>
+                            <strong>
+                              {formatQuantity(vianda.remainingPortions)}
+                            </strong>
+                          </td>
+                          <td>
+                            {formatProductionDateTime(vianda.producedAt)}
+                          </td>
+                          <td>{formatProductionDate(vianda.expirationDate)}</td>
+                          <td>${formatMoney(vianda.costPerPortion)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              <div className="section-heading">
+                <div>
+                  <h2>Historial de producciones</h2>
+                  <span>Las producciones más recientes aparecen primero.</span>
+                </div>
+              </div>
+
+              {productionsLoading &&
+                productions.length === 0 &&
+                !productionsError && (
+                  <div className="status-banner" role="status">
+                    Cargando el historial de producciones…
+                  </div>
+                )}
+
+              {productionsError && (
+                <div className="status-banner error" role="alert">
+                  <div>
+                    <strong>
+                      No pudimos cargar el historial de producciones.
+                    </strong>
+                    <p>{productionsError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => void loadProductions()}
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              )}
+
+              {!productionsLoading &&
+                !productionsError &&
+                productions.length === 0 && (
+                  <div className="expiry-empty">
+                    <div className="expiry-empty-icon">📋</div>
+                    <h3>Todavía no registraste producciones</h3>
+                    <p>
+                      Cuando confirmes una producción, va a quedar guardada acá
+                      con su costo y su vencimiento.
+                    </p>
+                  </div>
+                )}
+
+              {!productionsError && productions.length > 0 && (
+                <div className="inventory-table-container">
+                  <table className="inventory-table">
+                    <thead>
+                      <tr>
+                        <th>Fecha de producción</th>
+                        <th>Receta</th>
+                        <th>Producidas</th>
+                        <th>Restantes</th>
+                        <th>Vence</th>
+                        <th>Costo total</th>
+                        <th>Costo por vianda</th>
+                        <th>Notas</th>
+                      </tr>
+                    </thead>
+
+                    <tbody>
+                      {productions.map((production) => (
+                        <tr key={production.id}>
+                          <td>
+                            {formatProductionDateTime(production.producedAt)}
+                          </td>
+                          <td>{production.recipeName}</td>
+                          <td>{formatQuantity(production.portions)}</td>
+                          <td>{formatQuantity(production.remainingPortions)}</td>
+                          <td>
+                            {formatProductionDate(production.expirationDate)}
+                          </td>
+                          <td>${formatMoney(production.totalCost)}</td>
+                          <td>${formatMoney(production.costPerPortion)}</td>
+                          <td>{production.notes || "—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+
           {selectedRecipeId !== null && (
             <div className="modal-overlay" onClick={closeRecipeDetail}>
               <div
@@ -1709,6 +2925,19 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
                         {deactivatingRecipe
                           ? "Desactivando..."
                           : "Desactivar receta"}
+                      </button>
+                    )}
+
+                    {recipeDetail && !recipeDetail.active && (
+                      <button
+                        type="button"
+                        className="primary-button"
+                        onClick={() => void handleReactivateRecipe()}
+                        disabled={reactivatingRecipe}
+                      >
+                        {reactivatingRecipe
+                          ? "Reactivando..."
+                          : "Reactivar receta"}
                       </button>
                     )}
 

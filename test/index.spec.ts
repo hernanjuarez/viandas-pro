@@ -6,6 +6,7 @@ import schema0003 from "../migrations/0003_ingredient_conversions.sql";
 import schema0004 from "../migrations/0004_mvp_core.sql";
 import schema0005 from "../migrations/0005_e2_ingredients.sql";
 import schema0006 from "../migrations/0006_nutrition.sql";
+import { addDaysToDate, todayInArgentina } from "../src/shared/dates";
 
 const BASE_URL = "http://viandas-pro.test";
 
@@ -3072,6 +3073,295 @@ describe("API de recetas: baja lógica (DELETE, etapa E3)", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// E3: reactivación de recetas (PUT con active: true)
+// ---------------------------------------------------------------------------
+
+const RECIPE_REACTIVATED_MESSAGE = "Receta reactivada correctamente.";
+
+describe("API de recetas: reactivación (PUT, etapa E3)", () => {
+  it("reactiva con el body mínimo y conserva ingredientes, porciones y vida útil", async () => {
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    const recipeId = await createRecipe(
+      "Pollo con arroz",
+      4,
+      [
+        { ingredientId: chickenId, quantity: 2 },
+        { ingredientId: riceId, quantity: 1 },
+      ],
+      "Clásica"
+    );
+
+    // Vida útil distinta de la de fábrica para probar que la reactivación no la
+    // pisa (la vida útil se define al producir, §3.2).
+    await env.viandas_pro_db
+      .prepare("UPDATE recipes SET default_shelf_life_days = 7 WHERE id = ?")
+      .bind(recipeId)
+      .run();
+
+    const deactivated = await api(`/api/recipes/${recipeId}`, {
+      method: "DELETE",
+    });
+    expect(deactivated.status).toBe(200);
+    expect((await getRecipeDetail(recipeId)).active).toBe(false);
+    expect((await listRecipes())[0].active).toBe(false);
+
+    const reactivated = await putRecipe(recipeId, { active: true });
+
+    expect(reactivated.status).toBe(200);
+    expect(await reactivated.json()).toEqual({
+      message: RECIPE_REACTIVATED_MESSAGE,
+      id: recipeId,
+      active: true,
+    });
+
+    const detail = await getRecipeDetail(recipeId);
+
+    expect(detail.active).toBe(true);
+    expect(detail.name).toBe("Pollo con arroz");
+    expect(detail.description).toBe("Clásica");
+    expect(detail.portions).toBe(4);
+    expect(detail.defaultShelfLifeDays).toBe(7);
+    expect(detail.ingredients).toEqual([
+      {
+        ingredientId: chickenId,
+        ingredientName: "Pechuga de pollo",
+        unit: "kg",
+        quantity: 2,
+        averageUnitCost: 8000,
+        cost: 16000,
+      },
+      {
+        ingredientId: riceId,
+        ingredientName: "Arroz",
+        unit: "kg",
+        quantity: 1,
+        averageUnitCost: 10000,
+        cost: 10000,
+      },
+    ]);
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(2);
+  });
+
+  it("es idempotente: reactivar una receta ya activa devuelve 200 sin cambios", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const first = await putRecipe(recipeId, { active: true });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toEqual({
+      message: RECIPE_REACTIVATED_MESSAGE,
+      id: recipeId,
+      active: true,
+    });
+
+    const second = await putRecipe(recipeId, { active: true });
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({
+      message: RECIPE_REACTIVATED_MESSAGE,
+      id: recipeId,
+      active: true,
+    });
+
+    const detail = await getRecipeDetail(recipeId);
+
+    expect(detail.active).toBe(true);
+    expect(detail.name).toBe("Pollo al horno");
+    expect(detail.ingredients).toHaveLength(1);
+    expect(await countRows("recipes")).toBe(1);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("rechaza active:false con 400 y no cambia el estado de la receta", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+    await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+    expect((await getRecipeDetail(recipeId)).active).toBe(false);
+
+    const response = await putRecipe(recipeId, { active: false });
+
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { error: string };
+    expect(body.error).toMatch(/baja/i);
+    // La baja se hace con DELETE: la receta sigue inactiva y sin tocar.
+    expect((await getRecipeDetail(recipeId)).active).toBe(false);
+    expect(await countRows("recipes")).toBe(1);
+
+    // Tampoco se puede desactivar una receta activa por PUT.
+    const activeRecipeId = await createRecipe("Arroz con pollo", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+    const onActive = await putRecipe(activeRecipeId, { active: false });
+
+    expect(onActive.status).toBe(400);
+    expect((await getRecipeDetail(activeRecipeId)).active).toBe(true);
+  });
+
+  it("rechaza un active que no es boolean con 400", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const response = await putRecipe(recipeId, { active: "sí" });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "El estado de la receta no es válido.",
+    });
+    expect((await getRecipeDetail(recipeId)).active).toBe(true);
+  });
+
+  it("una edición completa sin active conserva el estado inactivo", async () => {
+    const chickenId = await createIngredient();
+    const riceId = await createIngredient({
+      name: "Arroz",
+      category: "Almacén",
+      quantity: 5,
+      unit: "kg",
+      totalCost: 50000,
+    });
+
+    const recipeId = await createRecipe(
+      "Pollo con arroz",
+      4,
+      [
+        { ingredientId: chickenId, quantity: 2 },
+        { ingredientId: riceId, quantity: 1 },
+      ],
+      "Original"
+    );
+    await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+
+    const response = await putRecipe(recipeId, {
+      name: "Arroz con pollo",
+      description: "Editada",
+      portions: 8,
+      ingredients: [{ ingredientId: riceId, quantity: 3 }],
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Receta actualizada correctamente.",
+      id: recipeId,
+    });
+
+    const detail = await getRecipeDetail(recipeId);
+
+    // Se guardaron los cambios pero la receta sigue dada de baja.
+    expect(detail.active).toBe(false);
+    expect(detail.name).toBe("Arroz con pollo");
+    expect(detail.description).toBe("Editada");
+    expect(detail.portions).toBe(8);
+    expect(detail.ingredients).toEqual([
+      {
+        ingredientId: riceId,
+        ingredientName: "Arroz",
+        unit: "kg",
+        quantity: 3,
+        averageUnitCost: 10000,
+        cost: 30000,
+      },
+    ]);
+    expect(await countRows("recipe_ingredients")).toBe(1);
+  });
+
+  it("una edición completa con active:true reactiva la receta", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+    await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+    expect((await getRecipeDetail(recipeId)).active).toBe(false);
+
+    const response = await putRecipe(recipeId, {
+      name: "Pollo al horno",
+      portions: 3,
+      ingredients: [{ ingredientId, quantity: 2 }],
+      active: true,
+    });
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      message: "Receta actualizada correctamente.",
+      id: recipeId,
+    });
+
+    const detail = await getRecipeDetail(recipeId);
+
+    expect(detail.active).toBe(true);
+    expect(detail.portions).toBe(3);
+    expect(detail.ingredients).toHaveLength(1);
+    expect(detail.ingredients[0].quantity).toBe(2);
+  });
+
+  it("tras reactivar, la receta vuelve al listado como activa", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+    await api(`/api/recipes/${recipeId}`, { method: "DELETE" });
+
+    const before = await listRecipes();
+    expect(before).toHaveLength(1);
+    expect(before[0].active).toBe(false);
+
+    await putRecipe(recipeId, { active: true });
+
+    const after = await listRecipes();
+
+    // El listado es lo que alimenta el selector de Producción: la receta
+    // reactivada vuelve a estar disponible.
+    expect(after).toHaveLength(1);
+    expect(after[0]).toMatchObject({
+      id: recipeId,
+      name: "Pollo al horno",
+      active: true,
+    });
+  });
+
+  it("responde 404 al reactivar una receta inexistente", async () => {
+    const response = await putRecipe(9999, { active: true });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: "La receta no existe." });
+  });
+
+  it("responde 400 ante un JSON mal formado sin romper la receta", async () => {
+    const ingredientId = await createIngredient();
+    const recipeId = await createRecipe("Pollo al horno", 2, [
+      { ingredientId, quantity: 1 },
+    ]);
+
+    const response = await api(`/api/recipes/${recipeId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: "{ esto no es json",
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: "Revisá los datos de la receta.",
+    });
+    const detail = await getRecipeDetail(recipeId);
+    expect(detail.name).toBe("Pollo al horno");
+    expect(detail.ingredients).toHaveLength(1);
+  });
+});
+
 describe("Rutas y métodos (caracterización previa al refactor)", () => {
   it("responde OPTIONS con los métodos CORS permitidos", async () => {
     const response = await api("/api/ingredients", { method: "OPTIONS" });
@@ -4337,5 +4627,204 @@ describe("API de producción: listados (etapa E4.2)", () => {
     expect(productions.map((production) => production.id)).toEqual([
       created.production.id,
     ]);
+  });
+});
+
+/**
+ * Inserta una producción por SQL directo (E4.4). El alta por API siempre deja
+ * `remaining_portions = portions`; para simular porciones ya consumidas
+ * (ventas/descartes de E5/E6 todavía no las descuentan) o para fijar el
+ * vencimiento sin depender del reloj del runner, se escribe la fila tal cual.
+ * Devuelve el id creado.
+ */
+async function insertProductionDirect(input: {
+  recipeId: number;
+  portions: number;
+  remainingPortions: number;
+  producedAt: string;
+  expirationDate: string;
+  totalCost?: number;
+  costPerPortion?: number;
+}): Promise<number> {
+  const inserted = await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO productions
+         (recipe_id, portions, remaining_portions, produced_at,
+          expiration_date, total_cost, cost_per_portion, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+    )
+    .bind(
+      input.recipeId,
+      input.portions,
+      input.remainingPortions,
+      input.producedAt,
+      input.expirationDate,
+      input.totalCost ?? 0,
+      input.costPerPortion ?? 0
+    )
+    .run();
+
+  return Number(inserted.meta.last_row_id);
+}
+
+describe("API de producción: cobertura E4.4 (huecos)", () => {
+  it("responde 405 en /api/viandas a métodos que no son GET", async () => {
+    for (const method of ["PUT", "DELETE", "POST"]) {
+      const response = await api("/api/viandas", { method });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: "Método no permitido.",
+      });
+    }
+  });
+
+  it("ordena /api/viandas de la producción más vieja a la más nueva y refleja remaining_portions", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const older = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      shelfLifeDays: 3650,
+    });
+    const newer = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-02T12:00:00.000Z",
+      shelfLifeDays: 3650,
+    });
+
+    const viandas = await listViandas();
+
+    expect(viandas.map((vianda) => vianda.id)).toEqual([
+      older.production.id,
+      newer.production.id,
+    ]);
+    expect(viandas.map((vianda) => vianda.remainingPortions)).toEqual([1, 2]);
+  });
+
+  it("desempata /api/viandas por id ascendente cuando comparten produced_at", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    // Insertadas fuera de orden a propósito: el orden de salida debe seguir
+    // `produced_at ASC, id ASC`, no el orden de inserción.
+    const tieHigherId = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+    });
+    const oldest = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-30T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+    });
+    const tieLowerId = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 3,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+    });
+
+    const viandas = await listViandas();
+
+    // oldest (11-30) primero; luego los del 12-01 por id ascendente.
+    expect(viandas.map((vianda) => vianda.id)).toEqual([
+      oldest,
+      tieHigherId,
+      tieLowerId,
+    ]);
+    expect(viandas.map((vianda) => vianda.remainingPortions)).toEqual([1, 2, 3]);
+  });
+
+  it("mantiene en /api/viandas una producción que vence hoy (borde D4)", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const today = todayInArgentina();
+    const yesterday = addDaysToDate(today, -1);
+
+    // Fila insertada por SQL para fijar `expiration_date` respecto de "hoy" sin
+    // depender del reloj del runner ni de la zona del servidor.
+    const expiresToday = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: today,
+    });
+    const expiredYesterday = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-01-02T12:00:00.000Z",
+      expirationDate: yesterday,
+    });
+
+    const viandas = await listViandas();
+    expect(viandas.map((vianda) => vianda.id)).toEqual([expiresToday]);
+
+    // La vencida sigue existiendo en el historial, solo se excluye del stock.
+    const productions = await listProductions();
+    expect(
+      productions.map((production) => production.id).sort((a, b) => a - b)
+    ).toEqual([expiresToday, expiredYesterday].sort((a, b) => a - b));
+  });
+
+  it("no recalcula el costo histórico de una producción al subir el precio del ingrediente", async () => {
+    const { ingredientId, recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(created.production.totalCost).toBe(2000);
+    expect(created.production.costPerPortion).toBe(2000);
+
+    // Compra más cara: 5 kg a 50000 => 10000 $/kg. El promedio sube, pero la
+    // producción ya guardada conserva su costo real (snapshot).
+    await addPurchase(ingredientId, {
+      quantity: 5,
+      totalCost: 50000,
+      purchaseDate: "2026-12-03",
+      expirationDate: "2099-12-31",
+    });
+
+    const productions = await listProductions();
+    const stored = productions.find(
+      (production) => production.id === created.production.id
+    );
+
+    expect(stored?.totalCost).toBe(2000);
+    expect(stored?.costPerPortion).toBe(2000);
+  });
+
+  it("excluye de /api/viandas las producciones sin porciones restantes", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    // E5/E6 todavía no descuentan porciones; se simula el consumo por SQL.
+    const soldOut = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 0,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+    });
+    const available = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 1,
+      producedAt: "2026-12-02T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+    });
+
+    const viandas = await listViandas();
+
+    expect(viandas.map((vianda) => vianda.id)).toEqual([available]);
+    expect(viandas.map((vianda) => vianda.id)).not.toContain(soldOut);
   });
 });

@@ -27,6 +27,10 @@ const QUANTITY_TOO_SMALL_MESSAGE =
   "Una de las cantidades es demasiado chica para la unidad del ingrediente. Revisala e intentá de nuevo.";
 const MISSING_RECIPE_MESSAGE = "La receta no existe.";
 const INVALID_RECIPE_ID_MESSAGE = "ID de receta inválido.";
+const INVALID_RECIPE_ACTIVE_MESSAGE = "El estado de la receta no es válido.";
+const DEACTIVATE_RECIPE_VIA_DELETE_MESSAGE =
+  "Para desactivar una receta usá la opción de baja.";
+const RECIPE_REACTIVATED_MESSAGE = "Receta reactivada correctamente.";
 
 type RecipeIngredientInput = {
   ingredientId: number;
@@ -38,6 +42,7 @@ type RecipeInput = {
   description?: unknown;
   portions?: unknown;
   ingredients?: unknown;
+  active?: unknown;
 };
 
 type ParsedRecipeInput = {
@@ -543,16 +548,64 @@ export async function handleRecipe(
 
   if (request.method === "PUT") {
     try {
+      // Se lee el estado actual porque una edición completa sin `active`
+      // conserva el estado y la reactivación mínima lo cambia solo a 1.
       const existing = await env.viandas_pro_db
-        .prepare("SELECT id FROM recipes WHERE id = ?")
+        .prepare("SELECT id, active FROM recipes WHERE id = ?")
         .bind(recipeId)
-        .first<{ id: number }>();
+        .first<{ id: number; active: number }>();
 
       if (!existing) {
         return json({ error: MISSING_RECIPE_MESSAGE }, 404);
       }
 
+      // El body se lee UNA sola vez: un Request se consume al leerlo.
       const data = await readRecipeInput(request);
+
+      // Estado (D11/D12/D13): `active` solo sirve para reactivar; la baja
+      // sigue siendo DELETE. Una edición completa sin `active` conserva el
+      // estado actual.
+      if (
+        data !== null &&
+        typeof data === "object" &&
+        data.active !== undefined
+      ) {
+        if (typeof data.active !== "boolean") {
+          return json({ error: INVALID_RECIPE_ACTIVE_MESSAGE }, 400);
+        }
+
+        if (data.active === false) {
+          return json(
+            { error: DEACTIVATE_RECIPE_VIA_DELETE_MESSAGE },
+            400
+          );
+        }
+      }
+
+      // Reactivación mínima: `{ active: true }` sin el resto de los campos.
+      // Es idempotente y no toca ingredientes, nombre, porciones ni vida útil.
+      const isReactivationOnly =
+        data !== null &&
+        typeof data === "object" &&
+        data.active === true &&
+        data.name === undefined &&
+        data.description === undefined &&
+        data.portions === undefined &&
+        data.ingredients === undefined;
+
+      if (isReactivationOnly) {
+        await env.viandas_pro_db
+          .prepare("UPDATE recipes SET active = 1 WHERE id = ?")
+          .bind(recipeId)
+          .run();
+
+        return json({
+          message: RECIPE_REACTIVATED_MESSAGE,
+          id: recipeId,
+          active: true,
+        });
+      }
+
       const validation = await validateRecipeInput(
         env.viandas_pro_db,
         data,
@@ -565,17 +618,21 @@ export async function handleRecipe(
 
       const { name, description, portions, items } = validation.value;
 
-      // Edición atómica: la cabecera y el reemplazo completo de ingredientes
-      // van en un solo batch. `active` y `default_shelf_life_days` se conservan
-      // (la baja es DELETE y la vida útil se define al producir).
+      // El estado solo cambia si el cliente pide reactivar; una edición
+      // completa sin `active` conserva el estado actual.
+      const nextActive = data?.active === true ? 1 : existing.active;
+
+      // Edición atómica: la cabecera (incluido el estado) y el reemplazo
+      // completo de ingredientes van en un solo batch. `default_shelf_life_days`
+      // se conserva (la vida útil se define al producir).
       await env.viandas_pro_db.batch([
         env.viandas_pro_db
           .prepare(
             `UPDATE recipes
-                SET name = ?, description = ?, portions = ?
+                SET name = ?, description = ?, portions = ?, active = ?
               WHERE id = ?`
           )
-          .bind(name, description, portions, recipeId),
+          .bind(name, description, portions, nextActive, recipeId),
         env.viandas_pro_db
           .prepare("DELETE FROM recipe_ingredients WHERE recipe_id = ?")
           .bind(recipeId),

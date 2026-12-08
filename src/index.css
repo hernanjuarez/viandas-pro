@@ -1198,3 +1198,101 @@ button:disabled {
     width: 100%;
   }
 }
+
+/* =================================
+   PRODUCCIÓN
+================================= */
+
+.production-card {
+  background: #ffffff;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  padding: 22px;
+}
+
+.production-card > h3 {
+  margin: 0 0 16px;
+  color: #34483b;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.production-card .ingredient-form {
+  margin: 0;
+}
+
+.production-preview {
+  margin-top: 6px;
+  padding-top: 18px;
+  border-top: 1px solid #edf0ed;
+}
+
+.production-preview > h3 {
+  margin: 0 0 14px;
+  color: #34483b;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.production-preview .inventory-table-container {
+  margin-top: 14px;
+}
+
+.production-preview .recipe-cost-summary {
+  margin-top: 16px;
+}
+
+.status-banner.success {
+  background: #f0fdf4;
+  border-color: #bbf7d0;
+  color: #166534;
+}
+
+.status-banner.success p {
+  color: #15803d;
+}
+
+.production-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 4px;
+}
+
+.production-summary > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: #f8faf8;
+  border: 1px solid #e8ece9;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.production-summary span {
+  color: #849188;
+  font-size: 11px;
+}
+
+.production-summary strong {
+  color: #24382d;
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.production-missing {
+  color: #b45309;
+  font-weight: 700;
+}
+
+.production-enough {
+  color: #15803d;
+  font-weight: 700;
+}
+
+@media (max-width: 600px) {
+  .production-summary {
+    grid-template-columns: 1fr;
+  }
+}
+
