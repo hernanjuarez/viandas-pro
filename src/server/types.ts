@@ -108,6 +108,39 @@ export type ProductionWithRecipeRow = ProductionRow & {
   recipe_name: string;
 };
 
+/**
+ * Fila de `discards` (pérdidas), alineada a la migración 0004. La coherencia
+ * entre `item_type` y las FKs la garantiza el CHECK de la tabla: un descarte de
+ * vianda trae `production_id` y deja `ingredient_id`/`lot_id` en `NULL`, y uno
+ * de ingrediente al revés.
+ */
+export type DiscardRow = {
+  id: number;
+  item_type: string;
+  ingredient_id: number | null;
+  lot_id: number | null;
+  production_id: number | null;
+  quantity: number;
+  unit_cost: number;
+  total_loss: number;
+  reason: string;
+  discarded_at: string;
+  notes: string | null;
+  created_at: string;
+};
+
+/**
+ * Descarte con los nombres resueltos por join para el historial: receta (vía
+ * producción) e ingrediente (vía `ingredient_id`). Los nombres del tipo que no
+ * corresponde quedan en `NULL`.
+ */
+export type DiscardWithNamesRow = DiscardRow & {
+  recipe_id: number | null;
+  recipe_name: string | null;
+  ingredient_name: string | null;
+  ingredient_unit: string | null;
+};
+
 export type LotRow = {
   id: number;
   ingredient_id: number;

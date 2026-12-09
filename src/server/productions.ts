@@ -3,10 +3,10 @@ import {
   requiredIngredientQuantity,
 } from "../shared/costs";
 import {
-  APP_TIME_ZONE,
   addDaysToDate,
-  isIsoDate,
+  isExpired,
   isIsoTimestamp,
+  normalizeArgentinaDateTime,
   todayInArgentina,
 } from "../shared/dates";
 import {
@@ -17,6 +17,7 @@ import {
 import { multiplyMoney } from "../shared/money";
 import { inactiveIngredientProductionMessage } from "./errors";
 import { json } from "./http";
+import { isStockGuardError } from "./stock";
 import type {
   ProductionLotRow,
   ProductionWithRecipeRow,
@@ -57,116 +58,6 @@ const SAVE_PRODUCTION_ERROR_MESSAGE = "No se pudo registrar la producción.";
  * inconsistentes y evita inventar un número distinto en cada producción.
  */
 const FALLBACK_SHELF_LIFE_DAYS = 5;
-
-/**
- * `datetime-local` de un `<input type="datetime-local">`: fecha y hora sin
- * zona. Se interpreta como hora local de Argentina, que es lo que envía la UI.
- * Se toleran segundos y fracciones opcionales (`14:35`, `14:35:00`,
- * `14:35:00.000`) porque algunos navegadores los incluyen.
- */
-const LOCAL_DATETIME_PATTERN =
-  /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?$/;
-
-const ARGENTINA_FORMATTER = new Intl.DateTimeFormat("en-US", {
-  timeZone: APP_TIME_ZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hourCycle: "h23",
-});
-
-/**
- * Desfase de Argentina (en minutos) para un instante concreto. Se calcula con
- * Intl en vez de hardcodear -3 para que siga siendo correcto si la zona cambia
- * (histórico o futuro).
- */
-function argentinaOffsetMinutes(instant: Date): number {
-  const parts: Record<string, string> = {};
-
-  for (const part of ARGENTINA_FORMATTER.formatToParts(instant)) {
-    if (part.type !== "literal") {
-      parts[part.type] = part.value;
-    }
-  }
-
-  const asUtc = Date.UTC(
-    Number(parts.year),
-    Number(parts.month) - 1,
-    Number(parts.day),
-    Number(parts.hour),
-    Number(parts.minute),
-    Number(parts.second)
-  );
-  // Intl no expone milisegundos: se comparan segundos completos.
-  const instantSeconds = Math.floor(instant.getTime() / 1000) * 1000;
-
-  return Math.round((asUtc - instantSeconds) / 60000);
-}
-
-/**
- * Normaliza la fecha/hora de producción a un timestamp ISO 8601 UTC (`...Z`),
- * que es como se guarda en `productions.produced_at` (contrato E4.0).
- *
- * Acepta:
- *  - un timestamp ISO 8601 con zona explícita (`Z` o `±HH:MM`), que se
- *    convierte al mismo instante en UTC;
- *  - una fecha/hora local sin zona (`YYYY-MM-DDTHH:mm[:ss]`), que se interpreta
- *    como hora de Argentina.
- *
- * Devuelve `null` si el valor no es una fecha/hora válida; el llamador decide
- * el mensaje.
- */
-export function normalizeProducedAt(value: unknown): string | null {
-  if (typeof value !== "string" || value.trim() === "") {
-    return null;
-  }
-
-  const input = value.trim();
-
-  if (isIsoTimestamp(input)) {
-    const instant = new Date(input);
-
-    return Number.isNaN(instant.getTime()) ? null : instant.toISOString();
-  }
-
-  const match = LOCAL_DATETIME_PATTERN.exec(input);
-
-  if (!match) {
-    return null;
-  }
-
-  const [, datePart, rawHours, rawMinutes, rawSeconds] = match;
-
-  if (!isIsoDate(datePart)) {
-    return null;
-  }
-
-  const hours = Number(rawHours);
-  const minutes = Number(rawMinutes);
-  const seconds = rawSeconds === undefined ? 0 : Number(rawSeconds);
-
-  if (hours > 23 || minutes > 59 || seconds > 59) {
-    return null;
-  }
-
-  const [year, month, day] = datePart.split("-").map(Number);
-  const wallTimeAsUtc = Date.UTC(year, month - 1, day, hours, minutes, seconds);
-
-  // Dos pasadas: el desfase depende del instante, y el instante depende del
-  // desfase. La primera estimación alcanza salvo justo en un cambio de hora;
-  // la segunda corrige ese caso.
-  const firstGuess = new Date(
-    wallTimeAsUtc - argentinaOffsetMinutes(new Date(wallTimeAsUtc)) * 60000
-  );
-  const corrected = new Date(
-    wallTimeAsUtc - argentinaOffsetMinutes(firstGuess) * 60000
-  );
-
-  return corrected.toISOString();
-}
 
 /**
  * Calcula el vencimiento de la producción: fecha local argentina del instante
@@ -267,7 +158,7 @@ export function parseProductionRequest(
     return { ok: false, status: 400, error: INVALID_PORTIONS_MESSAGE };
   }
 
-  const producedAt = normalizeProducedAt(raw.producedAt);
+  const producedAt = normalizeArgentinaDateTime(raw.producedAt);
 
   if (producedAt === null) {
     return { ok: false, status: 400, error: INVALID_PRODUCED_AT_MESSAGE };
@@ -355,18 +246,6 @@ type MissingStockDetail = {
   available: number;
   missing: number;
 };
-
-/**
- * Guarda del batch: el `UPDATE` condicional resta stock solo si alcanza y, si no
- * alcanza (carrera con otra producción), evalúa `json_extract('not-json', '$')`,
- * que hace fallar la sentencia. D1 ejecuta el batch como una transacción, así que
- * el error revierte también la cabecera y los descuentos previos.
- */
-function isStockGuardError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-
-  return /malformed JSON|json_extract|not-json/i.test(message);
-}
 
 /**
  * Lee el cuerpo de la producción sin convertir un JSON mal formado en un 500.
@@ -764,6 +643,10 @@ export async function handleProductions(
  * hoy todavía es vendible (D4). Las vencidas con stock solo salen de acá con un
  * descarte explícito; no se ocultan silenciosamente del stock físico, pero este
  * endpoint es exclusivamente el stock disponible para vender.
+ *
+ * `?includeExpired=true` (E5.1) devuelve también las producciones vencidas con
+ * stock y marca cada fila con `expired`, para poder descartarlas. Sin el flag,
+ * la forma de la respuesta es idéntica al stock vendible.
  */
 export async function handleViandas(
   request: Request,
@@ -773,28 +656,44 @@ export async function handleViandas(
     return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);
   }
 
+  const includeExpired =
+    new URL(request.url).searchParams.get("includeExpired") === "true";
+
   try {
     const today = todayInArgentina();
-    const { results } = await env.viandas_pro_db
-      .prepare(
-        `${PRODUCTION_SELECT}
+    const statement = includeExpired
+      ? env.viandas_pro_db.prepare(
+          `${PRODUCTION_SELECT}
+        WHERE p.remaining_portions > 0
+        ORDER BY p.produced_at ASC, p.id ASC`
+        )
+      : env.viandas_pro_db
+          .prepare(
+            `${PRODUCTION_SELECT}
         WHERE p.remaining_portions > 0
           AND p.expiration_date >= ?
         ORDER BY p.produced_at ASC, p.id ASC`
-      )
-      .bind(today)
-      .all<ProductionWithRecipeRow>();
+          )
+          .bind(today);
+
+    const { results } = await statement.all<ProductionWithRecipeRow>();
 
     return json(
-      results.map((row) => ({
-        id: row.id,
-        recipeId: row.recipe_id,
-        recipeName: row.recipe_name,
-        remainingPortions: row.remaining_portions,
-        producedAt: row.produced_at,
-        expirationDate: row.expiration_date,
-        costPerPortion: row.cost_per_portion,
-      }))
+      results.map((row) => {
+        const base = {
+          id: row.id,
+          recipeId: row.recipe_id,
+          recipeName: row.recipe_name,
+          remainingPortions: row.remaining_portions,
+          producedAt: row.produced_at,
+          expirationDate: row.expiration_date,
+          costPerPortion: row.cost_per_portion,
+        };
+
+        return includeExpired
+          ? { ...base, expired: isExpired(row.expiration_date, today) }
+          : base;
+      })
     );
   } catch (error) {
     console.error("Error al consultar el stock de viandas:", error);

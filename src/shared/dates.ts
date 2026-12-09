@@ -2,8 +2,9 @@
  * Fechas y zona horaria de Argentina.
  *
  * Qué sí hace: calcula "hoy" en America/Argentina/Buenos_Aires sin hardcodear
- * el -3, valida fechas ISO (`YYYY-MM-DD`) y timestamps ISO 8601 UTC, suma días
- * sin desfase de zona horaria, compara vencimientos y formatea para mostrar.
+ * el -3, valida fechas ISO (`YYYY-MM-DD`) y timestamps ISO 8601 UTC, normaliza
+ * una fecha/hora local de Argentina a UTC, suma días sin desfase de zona
+ * horaria, compara vencimientos y formatea para mostrar.
  *
  * Qué NO hace: no consulta la base de datos, no decide stock ni ventas y no
  * reformatea fechas que no estén en los formatos esperados: si algo no valida,
@@ -17,6 +18,14 @@ const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 const ISO_DATE_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const ISO_TIMESTAMP_PATTERN =
   /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Fecha/hora local sin zona (`datetime-local` de un `<input>`): se interpreta
+ * como hora de Argentina. Se toleran segundos y fracciones opcionales
+ * (`14:35`, `14:35:00`, `14:35:00.000`) porque algunos navegadores los incluyen.
+ */
+const LOCAL_DATETIME_PATTERN =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,9})?)?$/;
 
 const INVALID_DATE_MESSAGE =
   "La fecha no es válida. Usá el formato AAAA-MM-DD.";
@@ -112,6 +121,89 @@ function formatPartsInTimeZone(
   }
 
   return parts;
+}
+
+/**
+ * Desfase de Argentina (en minutos) para un instante concreto. Se calcula con
+ * Intl en vez de hardcodear -3 para que siga siendo correcto si la zona cambia
+ * (histórico o futuro).
+ */
+function argentinaOffsetMinutes(instant: Date): number {
+  const parts = formatPartsInTimeZone(instant, true);
+  const asUtc = Date.UTC(
+    Number(parts.year),
+    Number(parts.month) - 1,
+    Number(parts.day),
+    Number(parts.hour),
+    Number(parts.minute),
+    Number(parts.second)
+  );
+  // Intl no expone milisegundos: se comparan segundos completos.
+  const instantSeconds = Math.floor(instant.getTime() / 1000) * 1000;
+
+  return Math.round((asUtc - instantSeconds) / 60000);
+}
+
+/**
+ * Normaliza una fecha/hora a un timestamp ISO 8601 UTC (`...Z`), que es como se
+ * guarda en la base (`productions.produced_at`, `discards.discarded_at`).
+ *
+ * Acepta:
+ *  - un timestamp ISO 8601 con zona explícita (`Z` o `±HH:MM`), que se
+ *    convierte al mismo instante en UTC;
+ *  - una fecha/hora local sin zona (`YYYY-MM-DDTHH:mm[:ss]`), que se interpreta
+ *    como hora de Argentina.
+ *
+ * Devuelve `null` si el valor no es una fecha/hora válida (incluido cualquier
+ * valor que no sea un string); el llamador decide el mensaje.
+ */
+export function normalizeArgentinaDateTime(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") {
+    return null;
+  }
+
+  const input = value.trim();
+
+  if (isIsoTimestamp(input)) {
+    const instant = new Date(input);
+
+    return Number.isNaN(instant.getTime()) ? null : instant.toISOString();
+  }
+
+  const match = LOCAL_DATETIME_PATTERN.exec(input);
+
+  if (!match) {
+    return null;
+  }
+
+  const [, datePart, rawHours, rawMinutes, rawSeconds] = match;
+
+  if (!isIsoDate(datePart)) {
+    return null;
+  }
+
+  const hours = Number(rawHours);
+  const minutes = Number(rawMinutes);
+  const seconds = rawSeconds === undefined ? 0 : Number(rawSeconds);
+
+  if (hours > 23 || minutes > 59 || seconds > 59) {
+    return null;
+  }
+
+  const [year, month, day] = datePart.split("-").map(Number);
+  const wallTimeAsUtc = Date.UTC(year, month - 1, day, hours, minutes, seconds);
+
+  // Dos pasadas: el desfase depende del instante, y el instante depende del
+  // desfase. La primera estimación alcanza salvo justo en un cambio de hora;
+  // la segunda corrige ese caso.
+  const firstGuess = new Date(
+    wallTimeAsUtc - argentinaOffsetMinutes(new Date(wallTimeAsUtc)) * 60000
+  );
+  const corrected = new Date(
+    wallTimeAsUtc - argentinaOffsetMinutes(firstGuess) * 60000
+  );
+
+  return corrected.toISOString();
 }
 
 /**

@@ -1,3 +1,4 @@
+import { handleDiscards } from "./server/discards";
 import { corsHeaders, json } from "./server/http";
 import { handleIngredient } from "./server/ingredient";
 import { handleIngredients } from "./server/ingredients";
@@ -44,15 +45,19 @@ export default {
       return handleRecipe(request, env, Number(recipeIdMatch[1]));
     }
 
-    // PRODUCCIÓN Y STOCK DE VIANDAS (solo lectura en E4.1)
-    // El alta de producción (POST) llega en E4.2; por ahora los handlers
-    // responden 405 para cualquier método distinto de GET.
+    // PRODUCCIÓN Y STOCK DE VIANDAS
+    // GET lista historial y stock vendible; POST (E4.2) produce y descuenta
+    // ingredientes por FIFO. El resto de los métodos responde 405.
     if (url.pathname === "/api/productions") {
       return handleProductions(request, env);
     }
 
     if (url.pathname === "/api/viandas") {
       return handleViandas(request, env);
+    }
+
+    if (url.pathname === "/api/discards") {
+      return handleDiscards(request, env);
     }
 
     return json({ error: "Ruta no encontrada." }, 404);

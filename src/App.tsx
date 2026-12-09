@@ -41,12 +41,13 @@ import {
   formatDateTimeAr,
   todayInArgentina,
 } from "./shared/dates";
-import { formatMoney, sumMoney } from "./shared/money";
+import { formatMoney, multiplyMoney, sumMoney } from "./shared/money";
 import {
   fromInventoryQuantity,
   getRecipeEntryUnit,
   getRecipeEntryUnitLabel,
   isIngredientUnit,
+  roundQuantity,
   toInventoryQuantity,
   type IngredientUnit,
 } from "./shared/units";
@@ -57,7 +58,7 @@ const menuItems = [
   { label: "Recetas", icon: ChefHat, available: true },
   { label: "Producción", icon: ClipboardList, available: true },
   { label: "Ventas", icon: ShoppingCart, available: false },
-  { label: "Descartes", icon: Trash2, available: false },
+  { label: "Descartes", icon: Trash2, available: true },
 ];
 
 type PurchaseLot = {
@@ -163,6 +164,69 @@ type ViandaStock = {
   expirationDate: string;
   costPerPortion: number;
 };
+
+/**
+ * Vianda que se puede descartar: el mismo stock de `GET /api/viandas` pero con
+ * vencidas incluidas (`?includeExpired=true`) y la marca `expired` que agrega la
+ * API. Producción sigue usando `ViandaStock` sin el flag.
+ */
+type DiscardableVianda = ViandaStock & { expired: boolean };
+
+/** Fila del historial de descartes (GET /api/discards). */
+type Discard = {
+  id: number;
+  itemType: "vianda" | "ingredient";
+  productionId: number | null;
+  recipeId: number | null;
+  recipeName: string | null;
+  ingredientId: number | null;
+  ingredientName: string | null;
+  /** Unidad del ingrediente; `null` en los descartes de vianda. */
+  unit: string | null;
+  lotId: number | null;
+  quantity: number;
+  unitCost: number;
+  totalLoss: number;
+  reason: string;
+  /** Timestamp ISO 8601 UTC. */
+  discardedAt: string;
+  notes: string | null;
+};
+
+/** Tipo de descarte en el formulario. La API usa "ingredient". */
+type DiscardType = "vianda" | "ingredient";
+
+type DiscardFormState = {
+  itemType: DiscardType;
+  productionId: string;
+  ingredientId: string;
+  lotId: string;
+  quantity: string;
+  /** Motivo elegido; "Otro" habilita el detalle libre. */
+  reason: string;
+  customReason: string;
+  /** Valor de un `<input type="datetime-local">`: `YYYY-MM-DDTHH:mm`. */
+  discardedAt: string;
+  notes: string;
+};
+
+/** Filtros del historial. `itemType` vacío significa "todos". */
+type DiscardFilters = {
+  itemType: "" | DiscardType;
+  from: string;
+  to: string;
+};
+
+/** Motivos sugeridos (§4.5). "Otro" pide el detalle en texto libre. */
+const DISCARD_REASONS = [
+  "Vencido",
+  "Roto/dañado",
+  "Error de producción",
+  "Sobrante",
+  "Otro",
+] as const;
+
+const DISCARD_OTHER_REASON = "Otro";
 
 /** Datos que devuelve el backend cuando falta stock de uno o más ingredientes. */
 type StockShortageDetail = {
@@ -274,6 +338,22 @@ const emptyProductionForm = (): ProductionFormState => ({
   notes: "",
 });
 
+/**
+ * Formulario de descarte. Al guardar se mantiene el tipo elegido porque lo
+ * habitual es descartar varias cosas del mismo tipo seguidas.
+ */
+const emptyDiscardForm = (itemType: DiscardType = "vianda"): DiscardFormState => ({
+  itemType,
+  productionId: "",
+  ingredientId: "",
+  lotId: "",
+  quantity: "",
+  reason: "",
+  customReason: "",
+  discardedAt: nowInArgentinaForInput(),
+  notes: "",
+});
+
 /** Fecha y hora del input mostrada como "08/12/2026 14:35". */
 const formatProductionInput = (value: string): string => {
   const [datePart, timePart = ""] = value.split("T");
@@ -364,6 +444,56 @@ const readErrorBody = async (
     return { message, details: toStockShortageDetails(data.details) };
   } catch {
     return { message: fallback, details: [] };
+  }
+};
+
+/**
+ * Error del alta de descarte. Los `details` de descarte son un objeto con
+ * `requested/available/missing` (no una lista de faltantes como en producción),
+ * así que se resume en una frase con la unidad elegida. El stock que informa el
+ * servidor es el real al momento de guardar.
+ */
+const readDiscardErrorBody = async (
+  response: Response,
+  fallback: string,
+  unitLabel: string
+): Promise<{ message: string; detailsText: string }> => {
+  try {
+    const data = (await response.json()) as {
+      error?: unknown;
+      details?: unknown;
+    };
+    const message =
+      typeof data.error === "string" && data.error.trim() !== ""
+        ? data.error
+        : fallback;
+
+    let detailsText = "";
+
+    if (
+      data.details !== null &&
+      typeof data.details === "object" &&
+      !Array.isArray(data.details)
+    ) {
+      const details = data.details as Record<string, unknown>;
+      const requested = Number(details.requested);
+      const available = Number(details.available);
+      const missing = Number(details.missing);
+
+      if (
+        Number.isFinite(requested) &&
+        Number.isFinite(available) &&
+        Number.isFinite(missing)
+      ) {
+        const unit = unitLabel ? ` ${unitLabel}` : "";
+
+        detailsText = ` Pediste ${formatQuantity(requested)}${unit}, hay ${formatQuantity(available)}${unit} y faltan ${formatQuantity(missing)}${unit}.`;
+      }
+    }
+
+    return { message, detailsText };
+  } catch {
+    return { message: fallback, detailsText: "" };
   }
 };
 
@@ -458,6 +588,37 @@ function App() {
   const [savingProduction, setSavingProduction] = useState(false);
   // Evita un segundo envío antes de que React deshabilite el botón.
   const productionSubmitRef = useRef(false);
+
+  // Descartes (E5.5): historial con filtros y stock descartable (vencidos incluidos).
+  const [discards, setDiscards] = useState<Discard[]>([]);
+  const [discardsLoading, setDiscardsLoading] = useState(false);
+  const [discardsError, setDiscardsError] = useState<string | null>(null);
+  const [discardFilters, setDiscardFilters] = useState<DiscardFilters>({
+    itemType: "",
+    from: "",
+    to: "",
+  });
+  const [discardFilterError, setDiscardFilterError] = useState<string | null>(
+    null
+  );
+  const [discardableViandas, setDiscardableViandas] = useState<
+    DiscardableVianda[]
+  >([]);
+  const [discardableViandasLoading, setDiscardableViandasLoading] =
+    useState(false);
+  const [discardableViandasError, setDiscardableViandasError] = useState<
+    string | null
+  >(null);
+  const [discardForm, setDiscardForm] = useState<DiscardFormState>(
+    emptyDiscardForm
+  );
+  const [discardFormError, setDiscardFormError] = useState<string | null>(null);
+  const [discardSuccess, setDiscardSuccess] = useState<string | null>(null);
+  const [savingDiscard, setSavingDiscard] = useState(false);
+  // Mismo cuidado que Producción: el botón se deshabilita después de React.
+  const discardSubmitRef = useRef(false);
+  // Una respuesta vieja de filtros no debe pisar la del filtro actual.
+  const discardRequestRef = useRef(0);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -585,6 +746,95 @@ function App() {
   }, []);
 
   /**
+   * Historial de descartes, del más reciente al más antiguo. Los filtros viajan
+   * en la URL y el backend los valida igual. Se ignora una respuesta que llegue
+   * después de otro cambio de filtros.
+   */
+  const loadDiscards = useCallback(async (filters: DiscardFilters) => {
+    const requestId = discardRequestRef.current + 1;
+    discardRequestRef.current = requestId;
+
+    setDiscardsLoading(true);
+    setDiscardsError(null);
+
+    try {
+      const params = new URLSearchParams();
+
+      if (filters.itemType !== "") {
+        params.set("itemType", filters.itemType);
+      }
+      if (filters.from !== "") {
+        params.set("from", filters.from);
+      }
+      if (filters.to !== "") {
+        params.set("to", filters.to);
+      }
+
+      const query = params.toString();
+      const response = await fetch(
+        query === "" ? "/api/discards" : `/api/discards?${query}`
+      );
+
+      if (!response.ok) {
+        const { message } = await readErrorBody(
+          response,
+          "No se pudo cargar el historial de descartes."
+        );
+        throw new Error(message);
+      }
+
+      const data = (await response.json()) as Discard[];
+
+      if (discardRequestRef.current !== requestId) return;
+
+      setDiscards(data);
+    } catch (error) {
+      if (discardRequestRef.current !== requestId) return;
+
+      setDiscardsError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el historial de descartes."
+      );
+    } finally {
+      if (discardRequestRef.current === requestId) {
+        setDiscardsLoading(false);
+      }
+    }
+  }, []);
+
+  /**
+   * Viandas que se pueden descartar: incluye las vencidas, que no aparecen en
+   * el stock vendible. La API las marca con `expired`.
+   */
+  const loadDiscardableViandas = useCallback(async () => {
+    setDiscardableViandasLoading(true);
+    setDiscardableViandasError(null);
+
+    try {
+      const response = await fetch("/api/viandas?includeExpired=true");
+
+      if (!response.ok) {
+        const { message } = await readErrorBody(
+          response,
+          "No se pudo cargar el stock disponible para descartar."
+        );
+        throw new Error(message);
+      }
+
+      setDiscardableViandas((await response.json()) as DiscardableVianda[]);
+    } catch (error) {
+      setDiscardableViandasError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo cargar el stock disponible para descartar."
+      );
+    } finally {
+      setDiscardableViandasLoading(false);
+    }
+  }, []);
+
+  /**
    * Carga el detalle de una receta. Se guarda el número de pedido para que una
    * respuesta vieja no pise el detalle de la receta que se abrió después.
    */
@@ -662,6 +912,37 @@ function App() {
     reloadRecipes,
   ]);
 
+  // Al entrar a Descartes se recargan los ingredientes (el stock pudo cambiar
+  // en otra pantalla) y las viandas descartables, que incluyen las vencidas.
+  useEffect(() => {
+    if (activeSection !== "Descartes") return;
+
+    void loadDiscardableViandas();
+    void reloadIngredients().catch(() => {
+      // Si falla, el stock ya cargado sigue sirviendo de referencia.
+    });
+  }, [activeSection, loadDiscardableViandas, reloadIngredients]);
+
+  // El historial se recarga al entrar a la sección y cada vez que cambian los
+  // filtros. Un rango invertido se avisa en pantalla y no se envía al backend.
+  useEffect(() => {
+    if (activeSection !== "Descartes") return;
+
+    if (
+      discardFilters.from !== "" &&
+      discardFilters.to !== "" &&
+      discardFilters.from > discardFilters.to
+    ) {
+      setDiscardFilterError(
+        "La fecha desde no puede ser posterior a la fecha hasta."
+      );
+      return;
+    }
+
+    setDiscardFilterError(null);
+    void loadDiscards(discardFilters);
+  }, [activeSection, discardFilters, loadDiscards]);
+
   const [formData, setFormData] = useState(emptyForm);
   const [formError, setFormError] = useState<string | null>(null);
   const [editingIngredient, setEditingIngredient] =
@@ -704,6 +985,15 @@ function App() {
     if (daysRemaining <= 7) return "Por vencer";
 
     return "Vigente";
+  };
+
+  /** Clase visual de la píldora de vencimiento, reutilizando los estilos de stock. */
+  const getExpirationStatusClass = (status: string) => {
+    if (status === "Vencido") return "expired";
+    if (status === "Por vencer") return "warning";
+    if (status === "Vigente") return "available";
+
+    return "";
   };
 
   const getExpirationStock = (ingredient: Ingredient, status: string) => {
@@ -1882,6 +2172,383 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
     }
   };
 
+  /* =================================
+     DESCARTES
+  ================================= */
+
+  // Vencidas primero y luego por vencimiento ascendente: son las que más urge
+  // sacar. `expirationDate` es `YYYY-MM-DD`, así que se comparan como texto.
+  const discardableViandasSorted = [...discardableViandas].sort((a, b) => {
+    if (a.expired !== b.expired) return a.expired ? -1 : 1;
+    if (a.expirationDate !== b.expirationDate) {
+      return a.expirationDate < b.expirationDate ? -1 : 1;
+    }
+    return a.id - b.id;
+  });
+
+  const selectedDiscardVianda =
+    discardableViandasSorted.find(
+      (vianda) => String(vianda.id) === discardForm.productionId
+    ) ?? null;
+
+  // Incluye ingredientes inactivos: descartar stock existente es un movimiento
+  // histórico válido y la API lo permite (E5.3).
+  const discardableIngredients = ingredients.filter((ingredient) =>
+    ingredient.lots.some((lot) => getRemaining(lot) > 0)
+  );
+
+  const selectedDiscardIngredient =
+    discardableIngredients.find(
+      (ingredient) => String(ingredient.id) === discardForm.ingredientId
+    ) ?? null;
+
+  const discardableLots = selectedDiscardIngredient
+    ? selectedDiscardIngredient.lots.filter((lot) => getRemaining(lot) > 0)
+    : [];
+
+  const selectedDiscardLot =
+    discardableLots.find((lot) => String(lot.id) === discardForm.lotId) ?? null;
+
+  const discardIsVianda = discardForm.itemType === "vianda";
+
+  const selectedDiscardViandaStatus = selectedDiscardVianda
+    ? getExpirationStatus(selectedDiscardVianda.expirationDate)
+    : "";
+  const selectedDiscardLotStatus = selectedDiscardLot
+    ? getExpirationStatus(selectedDiscardLot.expirationDate)
+    : "";
+
+  /** Unidad explícita para etiquetas y mensajes. */
+  const discardUnitLabel = discardIsVianda
+    ? "viandas"
+    : selectedDiscardIngredient?.unit ?? "";
+
+  /** Stock disponible según lo elegido; `null` si todavía no hay selección. */
+  const discardAvailableStock = discardIsVianda
+    ? selectedDiscardVianda?.remainingPortions ?? null
+    : selectedDiscardLot
+      ? getRemaining(selectedDiscardLot)
+      : null;
+
+  /**
+   * Costo histórico de lo que se descarta: `costPerPortion` de la producción o
+   * `unitCost` del lote. Nunca el promedio actual del ingrediente.
+   */
+  const discardUnitCost = discardIsVianda
+    ? selectedDiscardVianda?.costPerPortion ?? null
+    : selectedDiscardLot?.unitCost ?? null;
+
+  const hasNumericDiscardQuantity =
+    discardForm.quantity.trim() !== "" &&
+    Number.isFinite(Number(discardForm.quantity));
+
+  const discardQuantityValue = hasNumericDiscardQuantity
+    ? Number(discardForm.quantity)
+    : 0;
+
+  // Igual que el backend: la cantidad de ingrediente se redondea a 3 decimales
+  // antes de comparar y valorizar; si redondea a cero, no es una cantidad real.
+  const discardEffectiveQuantity = hasNumericDiscardQuantity
+    ? discardIsVianda
+      ? discardQuantityValue
+      : roundQuantity(discardQuantityValue)
+    : 0;
+
+  const discardQuantityValid =
+    hasNumericDiscardQuantity &&
+    discardEffectiveQuantity > 0 &&
+    (discardIsVianda ? Number.isInteger(discardEffectiveQuantity) : true);
+
+  const discardExceedsStock =
+    discardQuantityValid &&
+    discardAvailableStock !== null &&
+    discardEffectiveQuantity > discardAvailableStock;
+
+  /** Aviso junto al campo de cantidad; `null` si no hay nada que corregir. */
+  let discardQuantityError: string | null = null;
+
+  if (discardForm.quantity.trim() !== "") {
+    if (!hasNumericDiscardQuantity) {
+      discardQuantityError = "La cantidad tiene que ser un número.";
+    } else if (discardQuantityValue <= 0) {
+      discardQuantityError = "La cantidad tiene que ser mayor que cero.";
+    } else if (discardIsVianda && !discardQuantityValid) {
+      discardQuantityError =
+        "La cantidad de viandas tiene que ser un número entero.";
+    } else if (!discardIsVianda && !discardQuantityValid) {
+      discardQuantityError =
+        "La cantidad es demasiado chica: se redondea a cero. Cargá una cantidad mayor.";
+    } else if (discardExceedsStock && discardAvailableStock !== null) {
+      discardQuantityError = `Solo quedan ${formatQuantity(
+        discardAvailableStock
+      )} ${discardUnitLabel} en stock.`;
+    }
+  }
+
+  const discardReasonText =
+    discardForm.reason === DISCARD_OTHER_REASON
+      ? discardForm.customReason.trim()
+      : discardForm.reason;
+
+  const discardSelectionMissing = discardIsVianda
+    ? selectedDiscardVianda === null
+    : selectedDiscardIngredient === null || selectedDiscardLot === null;
+
+  const discardSelectionLabel = discardIsVianda
+    ? selectedDiscardVianda?.recipeName ?? ""
+    : selectedDiscardIngredient?.name ?? "";
+
+  const canSubmitDiscard =
+    !savingDiscard &&
+    !discardSelectionMissing &&
+    discardQuantityValid &&
+    !discardExceedsStock &&
+    discardReasonText !== "" &&
+    discardForm.discardedAt !== "";
+
+  /** Vista previa en vivo con el costo histórico y el stock que quedaría. */
+  const discardPreview: {
+    quantity: number;
+    unitCost: number;
+    totalLoss: number;
+    remaining: number;
+    exceeds: boolean;
+    unitLabel: string;
+    label: string;
+  } | null = (() => {
+    if (
+      discardSelectionMissing ||
+      !discardQuantityValid ||
+      discardAvailableStock === null ||
+      discardUnitCost === null
+    ) {
+      return null;
+    }
+
+    return {
+      quantity: discardEffectiveQuantity,
+      unitCost: discardUnitCost,
+      totalLoss: multiplyMoney(discardEffectiveQuantity, discardUnitCost),
+      remaining: roundQuantity(
+        discardAvailableStock - discardEffectiveQuantity
+      ),
+      exceeds: discardEffectiveQuantity > discardAvailableStock,
+      unitLabel: discardUnitLabel,
+      label: discardSelectionLabel,
+    };
+  })();
+
+  const displayedViandasDiscarded = discards.reduce(
+    (total, discard) =>
+      discard.itemType === "vianda" ? total + discard.quantity : total,
+    0
+  );
+
+  const displayedLossTotal = sumMoney(
+    discards.map((discard) => discard.totalLoss)
+  );
+
+  const handleSubmitDiscard = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+
+    if (savingDiscard || discardSubmitRef.current) return;
+
+    setDiscardFormError(null);
+    setDiscardSuccess(null);
+
+    const isVianda = discardForm.itemType === "vianda";
+    const vianda = selectedDiscardVianda;
+    const ingredient = selectedDiscardIngredient;
+    const lot = selectedDiscardLot;
+
+    // Unión discriminada: deja el tipo y el stock a la vista sin repetir guardas.
+    const selection = isVianda
+      ? vianda
+        ? { kind: "vianda" as const, vianda }
+        : null
+      : ingredient && lot
+        ? { kind: "ingredient" as const, ingredient, lot }
+        : null;
+
+    if (selection === null) {
+      setDiscardFormError(
+        isVianda
+          ? "Elegí la producción de la que vas a descartar viandas."
+          : selectedDiscardIngredient === null
+            ? "Elegí el ingrediente que vas a descartar."
+            : "Elegí el lote del que vas a descartar."
+      );
+      return;
+    }
+
+    if (!discardQuantityValid) {
+      setDiscardFormError(
+        isVianda
+          ? "La cantidad de viandas tiene que ser un número entero mayor que cero."
+          : "La cantidad a descartar tiene que ser un número mayor que cero."
+      );
+      return;
+    }
+
+    const availableStock =
+      selection.kind === "vianda"
+        ? selection.vianda.remainingPortions
+        : getRemaining(selection.lot);
+
+    if (discardEffectiveQuantity > availableStock) {
+      setDiscardFormError(
+        `No se puede descartar más de lo que hay: quedan ${formatQuantity(
+          availableStock
+        )} ${selection.kind === "vianda" ? "viandas" : selection.ingredient.unit}.`
+      );
+      return;
+    }
+
+    if (discardReasonText === "") {
+      setDiscardFormError(
+        discardForm.reason === DISCARD_OTHER_REASON
+          ? "Escribí el motivo del descarte."
+          : "Elegí el motivo del descarte."
+      );
+      return;
+    }
+
+    if (discardReasonText.length > 200) {
+      setDiscardFormError("El motivo no puede superar los 200 caracteres.");
+      return;
+    }
+
+    if (!discardForm.discardedAt) {
+      setDiscardFormError("Indicá la fecha y hora del descarte.");
+      return;
+    }
+
+    const quantity = discardEffectiveQuantity;
+    const unitLabel =
+      selection.kind === "vianda" ? "viandas" : selection.ingredient.unit;
+    const unitCost =
+      selection.kind === "vianda"
+        ? selection.vianda.costPerPortion
+        : selection.lot.unitCost;
+    const label =
+      selection.kind === "vianda"
+        ? selection.vianda.recipeName
+        : selection.ingredient.name;
+    const totalLoss = multiplyMoney(quantity, unitCost);
+    const lossText =
+      unitCost > 0 ? `$${formatMoney(totalLoss)}` : "sin costo registrado";
+    const quantityText = `${formatQuantity(quantity)} ${
+      selection.kind === "vianda"
+        ? quantity === 1
+          ? "vianda"
+          : "viandas"
+        : unitLabel
+    }`;
+
+    const detailText =
+      selection.kind === "vianda"
+        ? `Producción de ${selection.vianda.recipeName} (vence el ${formatProductionDate(
+            selection.vianda.expirationDate
+          )})`
+        : `${selection.ingredient.name} del lote comprado el ${formatProductionDate(
+            selection.lot.purchaseDate
+          )}`;
+
+    const confirmed = window.confirm(
+      `Vas a registrar este descarte:\n\n` +
+        `Tipo: ${selection.kind === "vianda" ? "Vianda" : "Ingrediente"}\n` +
+        `Detalle: ${detailText}\n` +
+        `Cantidad: ${quantityText}\n` +
+        `Pérdida estimada: ${lossText}\n` +
+        `Motivo: ${discardReasonText}\n` +
+        `Fecha y hora: ${formatProductionInput(discardForm.discardedAt)}\n\n` +
+        `Se va a descontar stock de forma definitiva y no se puede deshacer. ¿Confirmás?`
+    );
+
+    if (!confirmed) return;
+
+    discardSubmitRef.current = true;
+    setSavingDiscard(true);
+
+    try {
+      const body =
+        selection.kind === "vianda"
+          ? {
+              itemType: "vianda" as const,
+              productionId: selection.vianda.id,
+              quantity,
+              reason: discardReasonText,
+              discardedAt: discardForm.discardedAt,
+              notes: discardForm.notes.trim(),
+            }
+          : {
+              itemType: "ingredient" as const,
+              ingredientId: selection.ingredient.id,
+              lotId: selection.lot.id,
+              quantity,
+              reason: discardReasonText,
+              discardedAt: discardForm.discardedAt,
+              notes: discardForm.notes.trim(),
+            };
+
+      const response = await fetch("/api/discards", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+
+      if (!response.ok) {
+        const { message, detailsText } = await readDiscardErrorBody(
+          response,
+          "No se pudo registrar el descarte.",
+          unitLabel
+        );
+        throw new Error(`${message}${detailsText}`);
+      }
+
+      const data = (await response.json()) as {
+        message?: string;
+        discard?: Discard & { remainingStock?: number };
+      };
+
+      const remainingStock = data.discard?.remainingStock;
+
+      const remainingText =
+        typeof remainingStock === "number"
+          ? selection.kind === "vianda"
+            ? ` Quedan ${formatQuantity(remainingStock)} ${
+                remainingStock === 1 ? "vianda" : "viandas"
+              } de esa producción.`
+            : ` Quedan ${formatQuantity(remainingStock)} ${unitLabel} en ese lote.`
+          : "";
+
+      setDiscardSuccess(
+        `Descarte registrado: ${quantityText} de ${label}. Pérdida: ${lossText}.${remainingText}`
+      );
+
+      // Se mantiene el tipo elegido para poder descartar otra cosa igual.
+      setDiscardForm(emptyDiscardForm(discardForm.itemType));
+
+      // El stock cambió: se refrescan historial, descartables, stock vendible
+      // y lotes de ingredientes para que la pantalla no muestre datos viejos.
+      await Promise.allSettled([
+        loadDiscards(discardFilters),
+        loadDiscardableViandas(),
+        loadViandas(),
+        reloadIngredients(),
+      ]);
+    } catch (error) {
+      setDiscardFormError(
+        error instanceof Error
+          ? error.message
+          : "No se pudo registrar el descarte."
+      );
+    } finally {
+      discardSubmitRef.current = false;
+      setSavingDiscard(false);
+    }
+  };
+
   return (
     <div className="app-layout">
       <aside className="sidebar">
@@ -2873,6 +3540,748 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
                     </tbody>
                   </table>
                 </div>
+              )}
+            </>
+          )}
+
+          {activeSection === "Descartes" && (
+            <>
+              <div className="section-heading">
+                <div>
+                  <h2>Descartes</h2>
+                  <span>
+                    Registrá pérdidas de viandas o ingredientes y consultá el
+                    historial. El stock se descuenta al guardar.
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="secondary-button"
+                  onClick={() => {
+                    void loadDiscards(discardFilters);
+                    void loadDiscardableViandas();
+                    void reloadIngredients().catch(() => {
+                      // Si falla, el stock ya cargado sigue sirviendo.
+                    });
+                  }}
+                  disabled={discardsLoading || discardableViandasLoading}
+                >
+                  {discardsLoading || discardableViandasLoading
+                    ? "Actualizando..."
+                    : "Actualizar"}
+                </button>
+              </div>
+
+              {discardSuccess && (
+                <div className="status-banner success" role="status">
+                  <div>
+                    <strong>¡Listo!</strong>
+                    <p>{discardSuccess}</p>
+                  </div>
+                </div>
+              )}
+
+              <div className="production-card">
+                <h3>Registrar descarte</h3>
+
+                <form
+                  className="ingredient-form"
+                  onSubmit={handleSubmitDiscard}
+                >
+                  {discardFormError && (
+                    <div className="form-error-banner" role="alert">
+                      {discardFormError}
+                    </div>
+                  )}
+
+                  <div className="form-grid">
+                    <div>
+                      <label htmlFor="discard-type">Qué vas a descartar</label>
+                      <select
+                        id="discard-type"
+                        value={discardForm.itemType}
+                        onChange={(e) => {
+                          const itemType =
+                            e.target.value === "ingredient"
+                              ? "ingredient"
+                              : "vianda";
+
+                          setDiscardForm({
+                            ...discardForm,
+                            itemType,
+                            productionId: "",
+                            ingredientId: "",
+                            lotId: "",
+                            quantity: "",
+                          });
+                          setDiscardFormError(null);
+                          setDiscardSuccess(null);
+                        }}
+                      >
+                        <option value="vianda">Vianda</option>
+                        <option value="ingredient">Ingrediente</option>
+                      </select>
+                    </div>
+
+                    {discardIsVianda ? (
+                      <div>
+                        <label htmlFor="discard-production">
+                          Producción de la que descartás
+                        </label>
+                        <select
+                          id="discard-production"
+                          value={discardForm.productionId}
+                          onChange={(e) => {
+                            setDiscardForm({
+                              ...discardForm,
+                              productionId: e.target.value,
+                              quantity: "",
+                            });
+                            setDiscardFormError(null);
+                            setDiscardSuccess(null);
+                          }}
+                          required
+                        >
+                          <option value="" disabled>
+                            Elegí una producción
+                          </option>
+
+                          {discardableViandasSorted.map((vianda) => {
+                            const status = getExpirationStatus(
+                              vianda.expirationDate
+                            );
+                            const statusLabel =
+                              status === "Vencido" ? "Vencida" : status;
+
+                            return (
+                              <option key={vianda.id} value={vianda.id}>
+                                {vianda.recipeName} — vence{" "}
+                                {formatProductionDate(vianda.expirationDate)} —
+                                quedan {formatQuantity(vianda.remainingPortions)}{" "}
+                                — ${formatMoney(vianda.costPerPortion)} por
+                                vianda — {statusLabel}
+                              </option>
+                            );
+                          })}
+                        </select>
+
+                        {discardableViandasLoading && (
+                          <small className="form-hint">
+                            Cargando viandas disponibles…
+                          </small>
+                        )}
+
+                        {discardableViandasError && (
+                          <small className="form-error">
+                            {discardableViandasError}{" "}
+                            <button
+                              type="button"
+                              className="secondary-button"
+                              onClick={() => void loadDiscardableViandas()}
+                            >
+                              Reintentar
+                            </button>
+                          </small>
+                        )}
+
+                        {!discardableViandasLoading &&
+                          !discardableViandasError &&
+                          discardableViandasSorted.length === 0 && (
+                            <small className="form-hint">
+                              No hay viandas con stock para descartar. Solo
+                              aparecen las producciones con porciones
+                              restantes, incluidas las vencidas.
+                            </small>
+                          )}
+
+                        {selectedDiscardVianda && (
+                          <small className="form-hint">
+                            <span
+                              className={`stock-status ${getExpirationStatusClass(
+                                selectedDiscardViandaStatus
+                              )}`}
+                            >
+                              {selectedDiscardViandaStatus === "Vencido"
+                                ? "Vencida"
+                                : selectedDiscardViandaStatus}
+                            </span>{" "}
+                            Quedan{" "}
+                            {formatQuantity(
+                              selectedDiscardVianda.remainingPortions
+                            )}{" "}
+                            viandas · $
+                            {formatMoney(selectedDiscardVianda.costPerPortion)}{" "}
+                            por vianda.
+                          </small>
+                        )}
+                      </div>
+                    ) : (
+                      <>
+                        <div>
+                          <label htmlFor="discard-ingredient">
+                            Ingrediente
+                          </label>
+                          <select
+                            id="discard-ingredient"
+                            value={discardForm.ingredientId}
+                            onChange={(e) => {
+                              setDiscardForm({
+                                ...discardForm,
+                                ingredientId: e.target.value,
+                                lotId: "",
+                                quantity: "",
+                              });
+                              setDiscardFormError(null);
+                              setDiscardSuccess(null);
+                            }}
+                            required
+                          >
+                            <option value="" disabled>
+                              Elegí un ingrediente
+                            </option>
+
+                            {discardableIngredients.map((ingredient) => (
+                              <option key={ingredient.id} value={ingredient.id}>
+                                {ingredient.name}
+                                {ingredient.active ? "" : " (inactivo)"}
+                              </option>
+                            ))}
+                          </select>
+
+                          {discardableIngredients.length === 0 && (
+                            <small className="form-hint">
+                              No hay ingredientes con stock para descartar.
+                            </small>
+                          )}
+
+                          {selectedDiscardIngredient &&
+                            !selectedDiscardIngredient.active && (
+                              <small className="form-hint">
+                                Este ingrediente está inactivo. Igual podés
+                                descartar el stock que le queda.
+                              </small>
+                            )}
+                        </div>
+
+                        <div>
+                          <label htmlFor="discard-lot">Lote</label>
+                          <select
+                            id="discard-lot"
+                            value={discardForm.lotId}
+                            onChange={(e) => {
+                              setDiscardForm({
+                                ...discardForm,
+                                lotId: e.target.value,
+                                quantity: "",
+                              });
+                              setDiscardFormError(null);
+                              setDiscardSuccess(null);
+                            }}
+                            disabled={!selectedDiscardIngredient}
+                            required
+                          >
+                            <option value="" disabled>
+                              Elegí un lote
+                            </option>
+
+                            {discardableLots.map((lot) => (
+                              <option key={lot.id} value={lot.id}>
+                                Lote #{lot.id} — compra{" "}
+                                {formatProductionDate(lot.purchaseDate)} —
+                                vence{" "}
+                                {lot.expirationDate
+                                  ? formatProductionDate(lot.expirationDate)
+                                  : "sin vencimiento"}{" "}
+                                — quedan {formatQuantity(getRemaining(lot))}{" "}
+                                {selectedDiscardIngredient?.unit ?? ""} — $
+                                {formatMoney(lot.unitCost)} por{" "}
+                                {selectedDiscardIngredient?.unit ?? ""} —{" "}
+                                {getExpirationStatus(lot.expirationDate)}
+                              </option>
+                            ))}
+                          </select>
+
+                          {selectedDiscardIngredient &&
+                            discardableLots.length === 0 && (
+                              <small className="form-hint">
+                                Este ingrediente no tiene lotes con stock.
+                              </small>
+                            )}
+
+                          {selectedDiscardLot &&
+                            selectedDiscardIngredient && (
+                              <small className="form-hint">
+                                <span
+                                  className={`stock-status ${getExpirationStatusClass(
+                                    selectedDiscardLotStatus
+                                  )}`}
+                                >
+                                  {selectedDiscardLotStatus}
+                                </span>{" "}
+                                Quedan{" "}
+                                {formatQuantity(
+                                  getRemaining(selectedDiscardLot)
+                                )}{" "}
+                                {selectedDiscardIngredient.unit} · $
+                                {formatMoney(selectedDiscardLot.unitCost)} por{" "}
+                                {selectedDiscardIngredient.unit}.
+                              </small>
+                            )}
+                        </div>
+                      </>
+                    )}
+
+                    <div>
+                      <label htmlFor="discard-quantity">
+                        {discardIsVianda
+                          ? "Cantidad de viandas"
+                          : `Cantidad a descartar${
+                              discardUnitLabel
+                                ? ` (${discardUnitLabel})`
+                                : ""
+                            }`}
+                      </label>
+                      <input
+                        id="discard-quantity"
+                        type="number"
+                        min={discardIsVianda ? "1" : "0.001"}
+                        step={discardIsVianda ? "1" : "0.001"}
+                        placeholder={discardIsVianda ? "Ej: 2" : "Ej: 1,5"}
+                        value={discardForm.quantity}
+                        onChange={(e) => {
+                          setDiscardForm({
+                            ...discardForm,
+                            quantity: e.target.value,
+                          });
+                          setDiscardFormError(null);
+                          setDiscardSuccess(null);
+                        }}
+                        required
+                      />
+
+                      {discardAvailableStock !== null && (
+                        <small className="form-hint">
+                          {discardIsVianda
+                            ? `Quedan ${formatQuantity(
+                                discardAvailableStock
+                              )} viandas de esta producción.`
+                            : `Quedan ${formatQuantity(
+                                discardAvailableStock
+                              )} ${discardUnitLabel} en este lote.`}
+                        </small>
+                      )}
+
+                      {discardQuantityError && (
+                        <small className="form-error">
+                          {discardQuantityError}
+                        </small>
+                      )}
+                    </div>
+
+                    <div>
+                      <label htmlFor="discard-reason">Motivo</label>
+                      <select
+                        id="discard-reason"
+                        value={discardForm.reason}
+                        onChange={(e) => {
+                          setDiscardForm({
+                            ...discardForm,
+                            reason: e.target.value,
+                            customReason:
+                              e.target.value === DISCARD_OTHER_REASON
+                                ? discardForm.customReason
+                                : "",
+                          });
+                          setDiscardFormError(null);
+                          setDiscardSuccess(null);
+                        }}
+                        required
+                      >
+                        <option value="" disabled>
+                          Elegí un motivo
+                        </option>
+                        {DISCARD_REASONS.map((reason) => (
+                          <option key={reason} value={reason}>
+                            {reason}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {discardForm.reason === DISCARD_OTHER_REASON && (
+                      <div>
+                        <label htmlFor="discard-custom-reason">
+                          Motivo (detalle)
+                        </label>
+                        <input
+                          id="discard-custom-reason"
+                          type="text"
+                          maxLength={200}
+                          placeholder="Ej: se cayó al transportarlo"
+                          value={discardForm.customReason}
+                          onChange={(e) => {
+                            setDiscardForm({
+                              ...discardForm,
+                              customReason: e.target.value,
+                            });
+                            setDiscardFormError(null);
+                            setDiscardSuccess(null);
+                          }}
+                          required
+                        />
+                        <small className="form-hint">
+                          Escribí el motivo: es obligatorio si elegís «Otro».
+                        </small>
+                      </div>
+                    )}
+
+                    <div>
+                      <label htmlFor="discard-datetime">
+                        Fecha y hora del descarte
+                      </label>
+                      <input
+                        id="discard-datetime"
+                        type="datetime-local"
+                        value={discardForm.discardedAt}
+                        onChange={(e) => {
+                          setDiscardForm({
+                            ...discardForm,
+                            discardedAt: e.target.value,
+                          });
+                          setDiscardFormError(null);
+                          setDiscardSuccess(null);
+                        }}
+                        required
+                      />
+                    </div>
+                  </div>
+
+                  <label htmlFor="discard-notes">Notas (opcional)</label>
+                  <input
+                    id="discard-notes"
+                    type="text"
+                    maxLength={500}
+                    placeholder="Ej: se rompió el envase"
+                    value={discardForm.notes}
+                    onChange={(e) =>
+                      setDiscardForm({
+                        ...discardForm,
+                        notes: e.target.value,
+                      })
+                    }
+                  />
+
+                  <div className="production-preview">
+                    <h3>Vista previa</h3>
+
+                    {discardPreview === null ? (
+                      <p className="table-note">
+                        Elegí qué vas a descartar y la cantidad para ver la
+                        pérdida estimada y cuánto va a quedar.
+                      </p>
+                    ) : (
+                      <>
+                        <div className="production-summary">
+                          <div>
+                            <span>Tipo</span>
+                            <strong>
+                              {discardIsVianda ? "Vianda" : "Ingrediente"}
+                            </strong>
+                          </div>
+
+                          <div>
+                            <span>Se descarta</span>
+                            <strong>
+                              {formatQuantity(discardPreview.quantity)}{" "}
+                              {discardPreview.unitLabel} de{" "}
+                              {discardPreview.label}
+                            </strong>
+                          </div>
+
+                          <div>
+                            <span>Costo unitario</span>
+                            <strong>
+                              {discardPreview.unitCost > 0
+                                ? `$${formatMoney(
+                                    discardPreview.unitCost
+                                  )}${
+                                    discardIsVianda
+                                      ? " por vianda"
+                                      : ` por ${discardUnitLabel}`
+                                  }`
+                                : "Sin costo registrado"}
+                            </strong>
+                          </div>
+
+                          <div>
+                            <span>Pérdida estimada</span>
+                            <strong>
+                              {discardPreview.unitCost > 0
+                                ? `$${formatMoney(discardPreview.totalLoss)}`
+                                : "Sin costo registrado"}
+                            </strong>
+                          </div>
+
+                          <div>
+                            <span>Quedarán</span>
+                            <strong>
+                              {discardPreview.exceeds
+                                ? "No alcanza el stock"
+                                : `${formatQuantity(
+                                    discardPreview.remaining
+                                  )} ${discardPreview.unitLabel}`}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <p className="table-note">
+                          Vas a descartar{" "}
+                          {formatQuantity(discardPreview.quantity)}{" "}
+                          {discardPreview.unitLabel} de {discardPreview.label}.{" "}
+                          {discardPreview.unitCost > 0
+                            ? `Pérdida estimada: $${formatMoney(
+                                discardPreview.totalLoss
+                              )}. `
+                            : "No hay costo registrado para lo que elegiste: la pérdida se guarda sin valor. "}
+                          {discardPreview.exceeds
+                            ? `Faltan ${formatQuantity(
+                                Math.abs(discardPreview.remaining)
+                              )} ${discardPreview.unitLabel} para poder descartar esa cantidad.`
+                            : `Quedarán ${formatQuantity(
+                                discardPreview.remaining
+                              )} ${discardPreview.unitLabel}.`}
+                        </p>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="form-actions">
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      onClick={() => {
+                        setDiscardForm(emptyDiscardForm(discardForm.itemType));
+                        setDiscardFormError(null);
+                        setDiscardSuccess(null);
+                      }}
+                      disabled={savingDiscard}
+                    >
+                      Limpiar
+                    </button>
+
+                    <button
+                      type="submit"
+                      className="primary-button"
+                      disabled={!canSubmitDiscard}
+                    >
+                      {savingDiscard ? "Registrando..." : "Registrar descarte"}
+                    </button>
+                  </div>
+                </form>
+              </div>
+
+              <div className="section-heading">
+                <div>
+                  <h2>Historial de descartes</h2>
+                  <span>Las pérdidas más recientes aparecen primero.</span>
+                </div>
+              </div>
+
+              <div className="production-card">
+                <h3>Filtros</h3>
+
+                <div className="ingredient-form">
+                  <div className="form-grid">
+                    <div>
+                      <label htmlFor="discard-filter-type">Tipo</label>
+                      <select
+                        id="discard-filter-type"
+                        value={discardFilters.itemType}
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          const itemType: DiscardFilters["itemType"] =
+                            value === "vianda" || value === "ingredient"
+                              ? value
+                              : "";
+
+                          setDiscardFilters({ ...discardFilters, itemType });
+                        }}
+                      >
+                        <option value="">Todos</option>
+                        <option value="vianda">Viandas</option>
+                        <option value="ingredient">Ingredientes</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <label htmlFor="discard-filter-from">Desde</label>
+                      <input
+                        id="discard-filter-from"
+                        type="date"
+                        value={discardFilters.from}
+                        onChange={(e) =>
+                          setDiscardFilters({
+                            ...discardFilters,
+                            from: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+
+                    <div>
+                      <label htmlFor="discard-filter-to">Hasta</label>
+                      <input
+                        id="discard-filter-to"
+                        type="date"
+                        value={discardFilters.to}
+                        onChange={(e) =>
+                          setDiscardFilters({
+                            ...discardFilters,
+                            to: e.target.value,
+                          })
+                        }
+                      />
+                    </div>
+                  </div>
+
+                  {discardFilterError && (
+                    <div className="form-error-banner" role="alert">
+                      {discardFilterError}
+                    </div>
+                  )}
+
+                  <p className="table-note">
+                    Los filtros se aplican al cambiarlos. El rango de fechas usa
+                    días de Argentina.
+                  </p>
+                </div>
+              </div>
+
+              <div className="stats-grid">
+                <div className="stat-card">
+                  <h3>{discards.length}</h3>
+                  <small>Descartes mostrados</small>
+                </div>
+
+                <div className="stat-card">
+                  <h3>{formatQuantity(displayedViandasDiscarded)}</h3>
+                  <small>Viandas descartadas</small>
+                </div>
+
+                <div className="stat-card">
+                  <h3>${formatMoney(displayedLossTotal)}</h3>
+                  <small>Pérdida total mostrada</small>
+                </div>
+              </div>
+
+              {discardsLoading && discards.length === 0 && !discardsError && (
+                <div className="status-banner" role="status">
+                  Cargando el historial de descartes…
+                </div>
+              )}
+
+              {discardsError && (
+                <div className="status-banner error" role="alert">
+                  <div>
+                    <strong>No pudimos cargar el historial de descartes.</strong>
+                    <p>{discardsError}</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="secondary-button"
+                    onClick={() => void loadDiscards(discardFilters)}
+                  >
+                    Reintentar
+                  </button>
+                </div>
+              )}
+
+              {!discardsLoading &&
+                !discardsError &&
+                discards.length === 0 && (
+                  <div className="expiry-empty">
+                    <div className="expiry-empty-icon">🗑️</div>
+                    <h3>Todavía no hay descartes</h3>
+                    <p>
+                      Cuando registres una pérdida de viandas o ingredientes, va
+                      a quedar guardada acá con su costo y su motivo.
+                    </p>
+                  </div>
+                )}
+
+              {!discardsError && discards.length > 0 && (
+                <>
+                  <div className="inventory-table-container">
+                    <table className="inventory-table">
+                      <thead>
+                        <tr>
+                          <th>Fecha y hora</th>
+                          <th>Tipo</th>
+                          <th>Receta o ingrediente</th>
+                          <th>Cantidad</th>
+                          <th>Costo unitario</th>
+                          <th>Pérdida</th>
+                          <th>Motivo</th>
+                          <th>Notas</th>
+                        </tr>
+                      </thead>
+
+                      <tbody>
+                        {discards.map((discard) => (
+                          <tr key={discard.id}>
+                            <td>
+                              {formatProductionDateTime(discard.discardedAt)}
+                            </td>
+                            <td>
+                              {discard.itemType === "vianda"
+                                ? "Vianda"
+                                : "Ingrediente"}
+                            </td>
+                            <td>
+                              {discard.itemType === "vianda"
+                                ? discard.recipeName || "Receta sin nombre"
+                                : discard.ingredientName ||
+                                  "Ingrediente sin nombre"}
+                              {discard.itemType === "ingredient" &&
+                                discard.lotId !== null && (
+                                  <small className="form-hint">
+                                    {" "}
+                                    · Lote #{discard.lotId}
+                                  </small>
+                                )}
+                            </td>
+                            <td>
+                              {formatQuantity(discard.quantity)}{" "}
+                              {discard.itemType === "vianda"
+                                ? discard.quantity === 1
+                                  ? "vianda"
+                                  : "viandas"
+                                : discard.unit ?? ""}
+                            </td>
+                            <td>
+                              ${formatMoney(discard.unitCost)}
+                              {discard.itemType === "vianda"
+                                ? " por vianda"
+                                : discard.unit
+                                  ? ` por ${discard.unit}`
+                                  : ""}
+                            </td>
+                            <td>${formatMoney(discard.totalLoss)}</td>
+                            <td>{discard.reason}</td>
+                            <td>{discard.notes || "—"}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <p className="table-note">
+                    Los descartes no se pueden editar ni borrar: quedan como
+                    historial de pérdidas. La pérdida usa el costo que tenía el
+                    lote o la producción al momento del descarte.
+                  </p>
+                </>
               )}
             </>
           )}

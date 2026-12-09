@@ -4806,7 +4806,8 @@ describe("API de producción: cobertura E4.4 (huecos)", () => {
   it("excluye de /api/viandas las producciones sin porciones restantes", async () => {
     const { recipeId } = await createSingleLotScenario();
 
-    // E5/E6 todavía no descuentan porciones; se simula el consumo por SQL.
+    // E5 ya descuenta porciones de viandas e ingredientes vía `/api/discards`;
+    // acá se simula el consumo por SQL para fijar `remaining_portions` en 0.
     const soldOut = await insertProductionDirect({
       recipeId,
       portions: 2,
@@ -4826,5 +4827,1673 @@ describe("API de producción: cobertura E4.4 (huecos)", () => {
 
     expect(viandas.map((vianda) => vianda.id)).toEqual([available]);
     expect(viandas.map((vianda) => vianda.id)).not.toContain(soldOut);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E5.2: descartes de viandas (POST /api/discards, GET /api/discards,
+// GET /api/viandas?includeExpired=true)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mensajes del contrato de E5.2. Se repiten textualmente a propósito: si el
+ * backend los cambia sin actualizar el contrato, la prueba tiene que fallar.
+ * No se cubre el stub de `itemType: "ingredient"` (lo reemplaza E5.3).
+ */
+const DISCARD_SUCCESS_MESSAGE = "Descarte registrado correctamente.";
+const INVALID_DISCARD_DATA_ERROR = "Revisá los datos del descarte.";
+const INVALID_DISCARD_ITEM_TYPE_ERROR =
+  "El tipo de descarte no es válido. Elegí vianda o ingrediente.";
+const INVALID_DISCARD_PRODUCTION_ID_ERROR =
+  "Elegí una producción válida para descartar.";
+const MISSING_DISCARD_PRODUCTION_ERROR = "La producción no existe.";
+const INVALID_DISCARD_QUANTITY_ERROR =
+  "La cantidad de viandas tiene que ser un número entero mayor a cero.";
+const INVALID_DISCARD_REASON_ERROR = "Indicá el motivo del descarte.";
+const DISCARD_REASON_TOO_LONG_ERROR =
+  "El motivo no puede superar los 200 caracteres.";
+const DISCARD_NOTES_TOO_LONG_ERROR =
+  "Las notas no pueden superar los 500 caracteres.";
+const INVALID_DISCARD_DISCARDED_AT_ERROR =
+  "La fecha y hora del descarte no es válida. Usá una fecha con hora.";
+const INSUFFICIENT_DISCARD_STOCK_ERROR =
+  "No hay suficientes viandas disponibles para descartar.";
+const DISCARD_STOCK_CHANGED_ERROR =
+  "El stock cambió mientras se registraba el descarte. Revisá el stock e intentá de nuevo.";
+const DISCARD_METHOD_NOT_ALLOWED_ERROR = "Método no permitido.";
+const INVALID_DISCARD_FILTER_DATE_ERROR =
+  "La fecha del filtro no es válida. Usá el formato AAAA-MM-DD.";
+const INVALID_DISCARD_DATE_RANGE_ERROR =
+  "La fecha desde no puede ser posterior a la fecha hasta.";
+
+/**
+ * Claves del objeto `discard` de la respuesta 201, en orden alfabético, para
+ * fijar el contrato. El alta NO incluye `unit` (solo el historial de GET lo
+ * trae, resuelto por join contra `ingredients`) y sí agrega `remainingStock`.
+ */
+const DISCARD_RESPONSE_KEYS = [
+  "discardedAt",
+  "id",
+  "ingredientId",
+  "ingredientName",
+  "itemType",
+  "lotId",
+  "notes",
+  "productionId",
+  "quantity",
+  "reason",
+  "recipeId",
+  "recipeName",
+  "remainingStock",
+  "totalLoss",
+  "unitCost",
+];
+
+/**
+ * Claves de una fila del historial (`toDiscardResponse`), en orden alfabético.
+ * A diferencia del alta, incluye `unit` (null en un descarte de vianda) y no
+ * incluye `remainingStock` (es un dato instantáneo del alta, no del historial).
+ */
+const DISCARD_HISTORY_KEYS = [
+  "discardedAt",
+  "id",
+  "ingredientId",
+  "ingredientName",
+  "itemType",
+  "lotId",
+  "notes",
+  "productionId",
+  "quantity",
+  "reason",
+  "recipeId",
+  "recipeName",
+  "totalLoss",
+  "unit",
+  "unitCost",
+];
+
+type DiscardCreateApi = {
+  message: string;
+  discard: {
+    id: number;
+    itemType: string;
+    productionId: number;
+    recipeId: number;
+    recipeName: string;
+    ingredientId: number | null;
+    ingredientName: string | null;
+    lotId: number | null;
+    quantity: number;
+    unitCost: number;
+    totalLoss: number;
+    reason: string;
+    discardedAt: string;
+    notes: string | null;
+    remainingStock: number;
+  };
+};
+
+type DiscardHistoryApi = {
+  id: number;
+  itemType: string;
+  productionId: number | null;
+  recipeId: number | null;
+  recipeName: string | null;
+  ingredientId: number | null;
+  ingredientName: string | null;
+  unit: string | null;
+  lotId: number | null;
+  quantity: number;
+  unitCost: number;
+  totalLoss: number;
+  reason: string;
+  discardedAt: string;
+  notes: string | null;
+};
+
+type DiscardDbRow = {
+  id: number;
+  item_type: string;
+  production_id: number | null;
+  ingredient_id: number | null;
+  lot_id: number | null;
+  quantity: number;
+  unit_cost: number;
+  total_loss: number;
+  reason: string;
+  discarded_at: string;
+  notes: string | null;
+};
+
+type ViandaWithExpiredApi = ViandaApi & { expired: boolean };
+
+async function postDiscard(body: unknown): Promise<Response> {
+  return postJson("/api/discards", body);
+}
+
+/** Alta por API que debe responder 201; devuelve el cuerpo ya tipado. */
+async function discardVianda(
+  body: Record<string, unknown>
+): Promise<DiscardCreateApi> {
+  const response = await postDiscard(body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as DiscardCreateApi;
+}
+
+/** Alta que debe fallar con un estado y un mensaje exactos. */
+async function expectDiscardError(
+  body: unknown,
+  status: number,
+  error: string
+): Promise<void> {
+  const response = await postDiscard(body);
+
+  expect(response.status).toBe(status);
+  // `toEqual` sobre el cuerpo completo también detecta detalles/SQL filtrados.
+  expect(await response.json()).toEqual({ error });
+}
+
+async function listDiscardsApi(query = ""): Promise<DiscardHistoryApi[]> {
+  const response = await api(`/api/discards${query}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as DiscardHistoryApi[];
+}
+
+/** Última fila de `discards` tal cual quedó en la base. */
+async function lastDiscardRow(): Promise<DiscardDbRow> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT * FROM discards ORDER BY id DESC LIMIT 1")
+    .first<DiscardDbRow>();
+
+  expect(row).not.toBeNull();
+  return row as DiscardDbRow;
+}
+
+/**
+ * Inserta un descarte por SQL directo para fijar `discarded_at` exacto o crear
+ * una fila de ingrediente (el alta por API de ingrediente todavía es un stub de
+ * E5.3 y no se prueba acá). El CHECK de la tabla exige las FKs coherentes.
+ */
+async function insertDiscardDirect(input: {
+  itemType: "ingredient" | "vianda";
+  ingredientId?: number | null;
+  lotId?: number | null;
+  productionId?: number | null;
+  quantity: number;
+  unitCost: number;
+  totalLoss: number;
+  reason: string;
+  discardedAt: string;
+  notes?: string | null;
+}): Promise<number> {
+  const inserted = await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO discards
+         (item_type, ingredient_id, lot_id, production_id, quantity,
+          unit_cost, total_loss, reason, discarded_at, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      input.itemType,
+      input.ingredientId ?? null,
+      input.lotId ?? null,
+      input.productionId ?? null,
+      input.quantity,
+      input.unitCost,
+      input.totalLoss,
+      input.reason,
+      input.discardedAt,
+      input.notes ?? null
+    )
+    .run();
+
+  return Number(inserted.meta.last_row_id);
+}
+
+/** `/api/viandas` con vencidas incluidas y la bandera `expired` por fila. */
+async function listViandasExtended(): Promise<ViandaWithExpiredApi[]> {
+  const response = await api("/api/viandas?includeExpired=true");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as ViandaWithExpiredApi[];
+}
+
+describe("API de descartes: alta de viandas (etapa E5.2)", () => {
+  it("registra un descarte parcial, descuenta stock y fija el contrato de la respuesta", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const created = await produce({
+      recipeId,
+      portions: 3,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const productionId = created.production.id;
+    // Snapshot antes del descarte: los ítems de producción no se tocan.
+    const itemsBefore = await itemsOfProduction(productionId);
+
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Se rompió la vianda",
+      notes: "  Se cayó al envasar  ",
+    });
+
+    expect(discarded.message).toBe(DISCARD_SUCCESS_MESSAGE);
+    expect(Object.keys(discarded.discard).sort()).toEqual(
+      DISCARD_RESPONSE_KEYS
+    );
+    expect(discarded.discard.id).toBeGreaterThan(0);
+    expect(discarded.discard.itemType).toBe("vianda");
+    expect(discarded.discard.productionId).toBe(productionId);
+    expect(discarded.discard.recipeId).toBe(recipeId);
+    expect(discarded.discard.recipeName).toBe("Guiso de lentejas");
+    expect(discarded.discard.ingredientId).toBeNull();
+    expect(discarded.discard.ingredientName).toBeNull();
+    expect(discarded.discard.lotId).toBeNull();
+    expect(discarded.discard.quantity).toBe(1);
+    // Costo snapshot de la producción (1 kg de un lote a 2000 $/kg).
+    expect(discarded.discard.unitCost).toBe(2000);
+    expect(discarded.discard.totalLoss).toBe(2000);
+    expect(discarded.discard.reason).toBe("Se rompió la vianda");
+    expect(discarded.discard.notes).toBe("Se cayó al envasar");
+    expect(discarded.discard.remainingStock).toBe(2);
+
+    // La fila guardada replica el snapshot y deja NULLs en el tipo que no toca.
+    const row = await lastDiscardRow();
+    expect(row.id).toBe(discarded.discard.id);
+    expect(row.item_type).toBe("vianda");
+    expect(row.production_id).toBe(productionId);
+    expect(row.ingredient_id).toBeNull();
+    expect(row.lot_id).toBeNull();
+    expect(row.quantity).toBe(1);
+    expect(row.unit_cost).toBe(2000);
+    expect(row.total_loss).toBe(2000);
+    expect(row.reason).toBe("Se rompió la vianda");
+    expect(row.notes).toBe("Se cayó al envasar");
+
+    // Stock descontado en productions, sin tocar el resto de la producción.
+    const after = await productionRow(productionId);
+    expect(after?.remaining_portions).toBe(2);
+    expect(after?.portions).toBe(3);
+    expect(after?.total_cost).toBe(created.production.totalCost);
+    expect(after?.cost_per_portion).toBe(created.production.costPerPortion);
+    expect(await itemsOfProduction(productionId)).toEqual(itemsBefore);
+  });
+
+  it("descuenta todo el stock en un descarte total y saca la producción de /api/viandas", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const productionId = created.production.id;
+
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 2,
+      reason: "Vencida",
+    });
+
+    expect(discarded.discard.remainingStock).toBe(0);
+
+    const after = await productionRow(productionId);
+    expect(after?.remaining_portions).toBe(0);
+
+    // Sin stock ya no es vendible…
+    expect(await listViandas()).toEqual([]);
+
+    // …pero sigue en el historial de producciones con 0 restantes.
+    const productions = await listProductions();
+    const stored = productions.find((production) => production.id === productionId);
+    expect(stored?.remainingPortions).toBe(0);
+    expect(stored?.portions).toBe(2);
+  });
+
+  it("usa el costo snapshot de la producción aunque después suba el precio del ingrediente", async () => {
+    const { ingredientId, recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(created.production.costPerPortion).toBe(2000);
+
+    // Compra posterior mucho más cara: 5 kg a 50000 => 10000 $/kg. El promedio
+    // actual sube, pero el descarte debe valorizar con el costo de la producción.
+    await addPurchase(ingredientId, {
+      quantity: 5,
+      totalCost: 50000,
+      purchaseDate: "2026-12-03",
+      expirationDate: "2099-12-31",
+    });
+
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId: created.production.id,
+      quantity: 1,
+      reason: "Error de producción",
+    });
+
+    expect(discarded.discard.unitCost).toBe(2000);
+    expect(discarded.discard.totalLoss).toBe(2000);
+
+    const after = await productionRow(created.production.id);
+    expect(after?.cost_per_portion).toBe(2000);
+    expect(after?.total_cost).toBe(2000);
+  });
+
+  it("excluye una vianda vencida de /api/viandas y la incluye con expired: true al pedir includeExpired", async () => {
+    const { recipeId } = await createSingleLotScenario();
+
+    const expired = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2020-01-01T12:00:00.000Z",
+      expirationDate: "2020-01-06",
+      totalCost: 3000,
+      costPerPortion: 1500,
+    });
+    const current = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 2000,
+    });
+
+    const vendibles = await listViandas();
+    expect(vendibles.map((vianda) => vianda.id)).toEqual([current]);
+    // Sin el flag la forma es la de siempre: no aparece `expired`.
+    expect(vendibles[0]).not.toHaveProperty("expired");
+
+    const extended = await listViandasExtended();
+    expect(extended.map((vianda) => vianda.id)).toEqual([expired, current]);
+    const expiredRow = extended.find((vianda) => vianda.id === expired);
+    const currentRow = extended.find((vianda) => vianda.id === current);
+    expect(expiredRow?.expired).toBe(true);
+    expect(expiredRow?.remainingPortions).toBe(2);
+    expect(currentRow?.expired).toBe(false);
+  });
+
+  it("permite descartar una vianda vencida (201) y descuenta su stock", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2020-01-01T12:00:00.000Z",
+      expirationDate: "2020-01-06",
+      totalCost: 3000,
+      costPerPortion: 1500,
+    });
+
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Vencida",
+      discardedAt: "2026-12-08T12:00:00.000Z",
+    });
+
+    expect(discarded.discard.unitCost).toBe(1500);
+    expect(discarded.discard.totalLoss).toBe(1500);
+    expect(discarded.discard.remainingStock).toBe(1);
+
+    const after = await productionRow(productionId);
+    expect(after?.remaining_portions).toBe(1);
+  });
+
+  it("permite descartar una vianda de una receta inactiva", async () => {
+    const ingredientId = await createIngredient({
+      name: "Ingrediente receta vieja",
+      expirationDate: "2099-12-31",
+    });
+
+    // Receta inactiva por SQL directo: el alta por API la crearía activa.
+    const recipeId = await insertRecipeWithLines(
+      "Receta discontinuada",
+      2,
+      [{ ingredientId, quantity: 0.5 }],
+      5,
+      0
+    );
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 4000,
+      costPerPortion: 2000,
+    });
+
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Sobrante",
+    });
+
+    expect(discarded.discard.recipeId).toBe(recipeId);
+    expect(discarded.discard.recipeName).toBe("Receta discontinuada");
+    expect(discarded.discard.remainingStock).toBe(1);
+  });
+
+  it("usa la fecha y hora actual (ISO UTC) cuando no se envía discardedAt", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    const before = Date.now();
+    const discarded = await discardVianda({
+      itemType: "vianda",
+      productionId: created.production.id,
+      quantity: 1,
+      reason: "Sobrante",
+    });
+    const after = Date.now();
+
+    const parsed = Date.parse(discarded.discard.discardedAt);
+    expect(Number.isNaN(parsed)).toBe(false);
+    expect(discarded.discard.discardedAt.endsWith("Z")).toBe(true);
+    // Tolerancia de ±5 minutos para no depender del reloj exacto del runner.
+    expect(parsed).toBeGreaterThanOrEqual(before - 5 * 60 * 1000);
+    expect(parsed).toBeLessThanOrEqual(after + 5 * 60 * 1000);
+
+    const row = await lastDiscardRow();
+    expect(row.discarded_at).toBe(discarded.discard.discardedAt);
+  });
+
+  it("rechaza descartar más viandas de las disponibles (409) sin escribir nada", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const productionId = created.production.id;
+
+    const response = await postDiscard({
+      itemType: "vianda",
+      productionId,
+      quantity: 3,
+      reason: "Vencida",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_DISCARD_STOCK_ERROR,
+      details: {
+        productionId,
+        recipeName: "Guiso de lentejas",
+        requested: 3,
+        available: 2,
+        missing: 1,
+      },
+    });
+
+    // Cero escrituras: ni descarte ni descuento parcial.
+    expect(await countInTable("discards")).toBe(0);
+    const after = await productionRow(productionId);
+    expect(after?.remaining_portions).toBe(2);
+  });
+
+  it("con dos descartes concurrentes sobre stock 1 nunca deja stock negativo ni filas duplicadas", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 2000,
+    });
+
+    // ATENCIÓN: Miniflare puede serializar las escrituras de D1 y no siempre
+    // reproducir la carrera real. Por eso no se exige un ganador concreto: se
+    // verifica la invariante (stock final = inicial − aceptado, nunca negativo y
+    // como máximo una fila aceptada por cada 201).
+    const body = {
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Vencida",
+    };
+    const responses = await Promise.all([postDiscard(body), postDiscard(body)]);
+
+    let acceptedQuantity = 0;
+    let acceptedCount = 0;
+
+    for (const response of responses) {
+      if (response.status === 201) {
+        const payload = (await response.json()) as DiscardCreateApi;
+        acceptedQuantity += payload.discard.quantity;
+        acceptedCount += 1;
+        continue;
+      }
+
+      expect(response.status).toBe(409);
+      const payload = (await response.json()) as { error: string };
+      expect([
+        INSUFFICIENT_DISCARD_STOCK_ERROR,
+        DISCARD_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    expect(acceptedCount).toBeLessThanOrEqual(1);
+
+    const after = await productionRow(productionId);
+    expect(after?.remaining_portions).toBeGreaterThanOrEqual(0);
+    expect(after?.remaining_portions).toBe(1 - acceptedQuantity);
+    expect(await countInTable("discards")).toBe(acceptedCount);
+  });
+
+  it("rechaza cuerpos inválidos con 400 (JSON malformado, null y no objeto)", async () => {
+    const malformed = await api("/api/discards", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: '{ "itemType": "vianda"',
+    });
+
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({
+      error: INVALID_DISCARD_DATA_ERROR,
+    });
+
+    await expectDiscardError(null, 400, INVALID_DISCARD_DATA_ERROR);
+    await expectDiscardError(42, 400, INVALID_DISCARD_DATA_ERROR);
+  });
+
+  it("rechaza itemType inválido y productionId inválido con 400", async () => {
+    await expectDiscardError(
+      { itemType: "otro", productionId: 1, quantity: 1, reason: "x" },
+      400,
+      INVALID_DISCARD_ITEM_TYPE_ERROR
+    );
+
+    for (const productionId of [undefined, null, 0, -5, 1.5, "abc"]) {
+      await expectDiscardError(
+        { itemType: "vianda", productionId, quantity: 1, reason: "x" },
+        400,
+        INVALID_DISCARD_PRODUCTION_ID_ERROR
+      );
+    }
+  });
+
+  it("rechaza ingredientId o lotId en un descarte de vianda con 400", async () => {
+    await expectDiscardError(
+      {
+        itemType: "vianda",
+        productionId: 1,
+        ingredientId: 5,
+        quantity: 1,
+        reason: "x",
+      },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+    await expectDiscardError(
+      { itemType: "vianda", productionId: 1, lotId: 5, quantity: 1, reason: "x" },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+  });
+
+  it("valida el motivo: ausente, vacío, no string o de más de 200 caracteres", async () => {
+    const base = { itemType: "vianda", productionId: 1, quantity: 1 };
+
+    await expectDiscardError(base, 400, INVALID_DISCARD_REASON_ERROR);
+    await expectDiscardError(
+      { ...base, reason: "   " },
+      400,
+      INVALID_DISCARD_REASON_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: 5 },
+      400,
+      INVALID_DISCARD_REASON_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: "a".repeat(201) },
+      400,
+      DISCARD_REASON_TOO_LONG_ERROR
+    );
+  });
+
+  it("valida notas (no string o de más de 500 caracteres) y discardedAt inválida", async () => {
+    const base = {
+      itemType: "vianda",
+      productionId: 1,
+      quantity: 1,
+      reason: "Vencida",
+    };
+
+    await expectDiscardError(
+      { ...base, notes: 42 },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+    await expectDiscardError(
+      { ...base, notes: "n".repeat(501) },
+      400,
+      DISCARD_NOTES_TOO_LONG_ERROR
+    );
+    await expectDiscardError(
+      { ...base, discardedAt: "ayer" },
+      400,
+      INVALID_DISCARD_DISCARDED_AT_ERROR
+    );
+  });
+
+  it("responde 404 si la producción no existe", async () => {
+    await expectDiscardError(
+      {
+        itemType: "vianda",
+        productionId: 9999,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      404,
+      MISSING_DISCARD_PRODUCTION_ERROR
+    );
+  });
+
+  it("rechaza cantidades no enteras o no positivas con 400", async () => {
+    const { recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 3,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    for (const quantity of [0, -1, 1.5, "abc", null, undefined]) {
+      await expectDiscardError(
+        {
+          itemType: "vianda",
+          productionId: created.production.id,
+          quantity,
+          reason: "Vencida",
+        },
+        400,
+        INVALID_DISCARD_QUANTITY_ERROR
+      );
+    }
+
+    // El rechazo no descuenta stock.
+    const after = await productionRow(created.production.id);
+    expect(after?.remaining_portions).toBe(3);
+    expect(await countInTable("discards")).toBe(0);
+  });
+
+  it("responde 405 a PUT, DELETE y PATCH", async () => {
+    for (const method of ["PUT", "DELETE", "PATCH"]) {
+      const response = await api("/api/discards", {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ itemType: "vianda", productionId: 1 }),
+      });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: DISCARD_METHOD_NOT_ALLOWED_ERROR,
+      });
+    }
+  });
+});
+
+describe("API de descartes: historial y filtros (etapa E5.2)", () => {
+  it("devuelve un array vacío cuando no hay descartes", async () => {
+    expect(await listDiscardsApi()).toEqual([]);
+  });
+
+  it("ordena el historial por discardedAt DESC, filtra por tipo y por día argentino", async () => {
+    const { ingredientId, recipeId } = await createSingleLotScenario();
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+
+    // 2026-12-08T02:30Z = 7/12 23:30 ART (día argentino anterior).
+    const first = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Primera",
+      discardedAt: "2026-12-08T02:30:00.000Z",
+    });
+    // 2026-12-09T02:30Z = 8/12 23:30 ART (todavía el día 8 en Argentina).
+    const second = await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Segunda",
+      discardedAt: "2026-12-09T02:30:00.000Z",
+    });
+
+    // Fila de ingrediente insertada por SQL: el stub de E5.3 no se prueba, pero
+    // sirve para comprobar que el filtro itemType separa los tipos.
+    const lots = await lotsInFifoOrder(ingredientId);
+    const ingredientDiscard = await insertDiscardDirect({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lots[0].id,
+      quantity: 1,
+      unitCost: 2000,
+      totalLoss: 2000,
+      reason: "Roto",
+      // 2026-12-09T03:00Z = 9/12 00:00 ART: ya cae fuera del día 8.
+      discardedAt: "2026-12-09T03:00:00.000Z",
+    });
+
+    const all = await listDiscardsApi();
+    expect(all.map((discard) => discard.id)).toEqual([
+      ingredientDiscard,
+      second.discard.id,
+      first.discard.id,
+    ]);
+
+    // Forma exacta de una fila del historial de vianda.
+    const viandaRow = all.find((discard) => discard.id === second.discard.id);
+    expect(viandaRow).toBeDefined();
+    expect(Object.keys(viandaRow as DiscardHistoryApi).sort()).toEqual(
+      DISCARD_HISTORY_KEYS
+    );
+    expect(viandaRow?.itemType).toBe("vianda");
+    expect(viandaRow?.productionId).toBe(productionId);
+    expect(viandaRow?.recipeId).toBe(recipeId);
+    expect(viandaRow?.recipeName).toBe("Guiso de lentejas");
+    expect(viandaRow?.ingredientId).toBeNull();
+    expect(viandaRow?.ingredientName).toBeNull();
+    expect(viandaRow?.unit).toBeNull();
+    expect(viandaRow?.lotId).toBeNull();
+    expect(viandaRow?.discardedAt).toBe("2026-12-09T02:30:00.000Z");
+
+    // La fila de ingrediente resuelve sus nombres y deja la receta en null.
+    const ingredientRow = all.find(
+      (discard) => discard.id === ingredientDiscard
+    );
+    expect(ingredientRow?.itemType).toBe("ingredient");
+    expect(ingredientRow?.productionId).toBeNull();
+    expect(ingredientRow?.recipeName).toBeNull();
+    expect(ingredientRow?.ingredientId).toBe(ingredientId);
+    expect(ingredientRow?.ingredientName).toBe("Guiso de lentejas");
+    expect(ingredientRow?.unit).toBe("kg");
+
+    const onlyViandas = await listDiscardsApi("?itemType=vianda");
+    expect(onlyViandas.map((discard) => discard.id)).toEqual([
+      second.discard.id,
+      first.discard.id,
+    ]);
+
+    // Borde de día argentino: el descarte de las 02:30Z del 9/12 es del día 8.
+    const day8 = await listDiscardsApi("?from=2026-12-08&to=2026-12-08");
+    expect(day8.map((discard) => discard.id)).toEqual([second.discard.id]);
+  });
+
+  it("responde 400 con fechas de filtro inválidas, rango invertido o itemType inválido", async () => {
+    const expectFilterError = async (query: string, error: string) => {
+      const response = await api(`/api/discards${query}`);
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error });
+    };
+
+    await expectFilterError(
+      "?from=2026-12-32&to=2026-12-08",
+      INVALID_DISCARD_FILTER_DATE_ERROR
+    );
+    await expectFilterError(
+      "?from=2026-12-08&to=ayer",
+      INVALID_DISCARD_FILTER_DATE_ERROR
+    );
+    await expectFilterError(
+      "?from=2026-12-09&to=2026-12-08",
+      INVALID_DISCARD_DATE_RANGE_ERROR
+    );
+    await expectFilterError(
+      "?itemType=otro",
+      INVALID_DISCARD_ITEM_TYPE_ERROR
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E5.4: descarte de ingredientes por lote (POST /api/discards con
+// itemType: "ingredient", E5.3)
+// ---------------------------------------------------------------------------
+
+/**
+ * Mensajes del contrato de E5.4. Se repiten textualmente a propósito, como en
+ * E5.2: si el backend los cambia sin actualizar el contrato, la prueba tiene
+ * que fallar. Motivo, fecha y notas reusán las constantes ya declaradas arriba
+ * (`INVALID_DISCARD_REASON_ERROR`, `DISCARD_REASON_TOO_LONG_ERROR`,
+ * `INVALID_DISCARD_DATA_ERROR`, `DISCARD_NOTES_TOO_LONG_ERROR`,
+ * `INVALID_DISCARD_DISCARDED_AT_ERROR`) porque ambas ramas comparten esos
+ * mensajes.
+ */
+const INVALID_DISCARD_INGREDIENT_ID_ERROR =
+  "Elegí un ingrediente válido para descartar.";
+const INVALID_DISCARD_LOT_ID_ERROR = "Elegí un lote válido para descartar.";
+const MISSING_DISCARD_INGREDIENT_ERROR = "El ingrediente no existe.";
+const MISSING_DISCARD_LOT_ERROR = "El lote no existe.";
+const DISCARD_LOT_INGREDIENT_MISMATCH_ERROR =
+  "El lote no pertenece al ingrediente elegido.";
+const INVALID_DISCARD_INGREDIENT_QUANTITY_ERROR =
+  "La cantidad a descartar tiene que ser mayor a cero.";
+const DISCARD_QUANTITY_TOO_SMALL_ERROR =
+  "La cantidad es demasiado chica: se redondea a cero. Cargá una cantidad mayor.";
+const INSUFFICIENT_DISCARD_LOT_STOCK_ERROR =
+  "No hay suficiente stock en ese lote para descartar.";
+
+/**
+ * Claves del objeto `discard` de la respuesta 201 de un descarte de
+ * ingrediente, en orden alfabético, para fijar el contrato: son 16 claves,
+ * las 15 de viandas más `unit` (la unidad del ingrediente, del lote
+ * descartado).
+ */
+const INGREDIENT_DISCARD_RESPONSE_KEYS = [
+  "discardedAt",
+  "id",
+  "ingredientId",
+  "ingredientName",
+  "itemType",
+  "lotId",
+  "notes",
+  "productionId",
+  "quantity",
+  "reason",
+  "recipeId",
+  "recipeName",
+  "remainingStock",
+  "totalLoss",
+  "unit",
+  "unitCost",
+];
+
+type IngredientDiscardCreateApi = {
+  message: string;
+  discard: {
+    id: number;
+    itemType: string;
+    productionId: null;
+    recipeId: null;
+    recipeName: null;
+    ingredientId: number;
+    ingredientName: string;
+    unit: string;
+    lotId: number;
+    quantity: number;
+    unitCost: number;
+    totalLoss: number;
+    reason: string;
+    discardedAt: string;
+    notes: string | null;
+    remainingStock: number;
+  };
+};
+
+/** Alta de ingrediente por API que debe responder 201; devuelve el cuerpo tipado. */
+async function discardIngredient(
+  body: Record<string, unknown>
+): Promise<IngredientDiscardCreateApi> {
+  const response = await postDiscard(body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as IngredientDiscardCreateApi;
+}
+
+/** Stock y costo de un lote concreto, leídos directo de la base. */
+async function lotStockById(
+  ingredientId: number,
+  lotId: number
+): Promise<LotStockDbRow> {
+  const lot = (await lotsInFifoOrder(ingredientId)).find(
+    (candidate) => candidate.id === lotId
+  );
+
+  if (!lot) {
+    throw new Error(`No se encontró el lote ${lotId} del ingrediente ${ingredientId}.`);
+  }
+
+  return lot;
+}
+
+describe("API de descartes: alta de ingredientes (etapa E5.4)", () => {
+  it("registra un descarte parcial de un lote, descuenta ese lote y no toca producciones ni otros lotes", async () => {
+    const ingredientId = await createIngredient({
+      name: "Pollo descarte parcial",
+      quantity: 10,
+      totalCost: 80000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    // Segundo lote: 5 kg a 9000 $/kg. El descarte va sobre este lote.
+    await addPurchase(ingredientId, {
+      quantity: 5,
+      totalCost: 45000,
+      purchaseDate: "2026-12-02",
+      expirationDate: "2099-12-31",
+    });
+    const recipeId = await createRecipe("Pollo descarte parcial", 1, [
+      { ingredientId, quantity: 1 },
+    ]);
+    // Una producción previa consume 1 kg FIFO del primer lote y deja ítems
+    // que el descarte de ingredientes no debe tocar.
+    const created = await produce({
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const productionId = created.production.id;
+    const itemsBefore = await itemsOfProduction(productionId);
+
+    const lotsBefore = await lotsInFifoOrder(ingredientId);
+    const firstLotId = lotsBefore[0].id;
+    const secondLotId = lotsBefore[1].id;
+
+    const discarded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: secondLotId,
+      quantity: 1.234,
+      reason: "  Se humedeció en el estante  ",
+      discardedAt: "2026-12-08T12:00:00.000Z",
+      notes: "  Bolsa rota  ",
+    });
+
+    expect(discarded.message).toBe(DISCARD_SUCCESS_MESSAGE);
+    expect(Object.keys(discarded.discard).sort()).toEqual(
+      INGREDIENT_DISCARD_RESPONSE_KEYS
+    );
+    expect(discarded.discard.id).toBeGreaterThan(0);
+    expect(discarded.discard.itemType).toBe("ingredient");
+    expect(discarded.discard.productionId).toBeNull();
+    expect(discarded.discard.recipeId).toBeNull();
+    expect(discarded.discard.recipeName).toBeNull();
+    expect(discarded.discard.ingredientId).toBe(ingredientId);
+    expect(discarded.discard.ingredientName).toBe("Pollo descarte parcial");
+    expect(discarded.discard.unit).toBe("kg");
+    expect(discarded.discard.lotId).toBe(secondLotId);
+    expect(discarded.discard.quantity).toBe(1.234);
+    // Snapshot del lote elegido: 9000 $/kg; pérdida 1.234 × 9000 = 11106.
+    expect(discarded.discard.unitCost).toBe(9000);
+    expect(discarded.discard.totalLoss).toBe(11106);
+    expect(discarded.discard.reason).toBe("Se humedeció en el estante");
+    expect(discarded.discard.discardedAt).toBe("2026-12-08T12:00:00.000Z");
+    expect(discarded.discard.notes).toBe("Bolsa rota");
+    expect(discarded.discard.remainingStock).toBe(3.766);
+
+    // La fila guardada lleva ingrediente y lote, y producción en NULL (CHECK).
+    const row = await lastDiscardRow();
+    expect(row.id).toBe(discarded.discard.id);
+    expect(row.item_type).toBe("ingredient");
+    expect(row.ingredient_id).toBe(ingredientId);
+    expect(row.lot_id).toBe(secondLotId);
+    expect(row.production_id).toBeNull();
+    expect(row.quantity).toBe(1.234);
+    expect(row.unit_cost).toBe(9000);
+    expect(row.total_loss).toBe(11106);
+    expect(row.reason).toBe("Se humedeció en el estante");
+    expect(row.notes).toBe("Bolsa rota");
+
+    // Solo se descontó el lote elegido; el otro conserva stock y costo.
+    expect(await lotStockById(ingredientId, secondLotId)).toEqual({
+      id: secondLotId,
+      remaining_quantity: 3.766,
+      unit_cost: 9000,
+    });
+    expect(await lotStockById(ingredientId, firstLotId)).toEqual({
+      id: firstLotId,
+      remaining_quantity: 9,
+      unit_cost: 8000,
+    });
+
+    // La misma lectura se ve vía GET /api/ingredients.
+    const listed = findIngredient(await listIngredientsE2(), ingredientId);
+    expect(
+      listed.lots.find((lot) => lot.id === secondLotId)?.remainingQuantity
+    ).toBe(3.766);
+    expect(
+      listed.lots.find((lot) => lot.id === firstLotId)?.remainingQuantity
+    ).toBe(9);
+
+    // Producciones e ítems de producción quedan intactos.
+    const production = await productionRow(productionId);
+    expect(production?.remaining_portions).toBe(1);
+    expect(production?.portions).toBe(1);
+    expect(production?.total_cost).toBe(created.production.totalCost);
+    expect(production?.cost_per_portion).toBe(created.production.costPerPortion);
+    expect(await itemsOfProduction(productionId)).toEqual(itemsBefore);
+  });
+
+  it("descuenta todo el lote en un descarte total y conserva la fila del lote y el descarte", async () => {
+    const ingredientId = await createIngredient({
+      name: "Arroz descarte total",
+      quantity: 2,
+      totalCost: 10000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    const discarded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 2,
+      reason: "Vencido por humedad",
+    });
+
+    expect(discarded.discard.remainingStock).toBe(0);
+    expect(discarded.discard.unitCost).toBe(5000);
+    expect(discarded.discard.totalLoss).toBe(10000);
+
+    // El lote queda en 0 pero su fila (y su costo) permanecen en la base.
+    expect(await lotsInFifoOrder(ingredientId)).toEqual([
+      { id: lot.id, remaining_quantity: 0, unit_cost: 5000 },
+    ]);
+    expect(await countInTable("ingredient_lots")).toBe(1);
+
+    // Vía API el lote histórico sigue listado con 0: ya no aporta al stock
+    // disponible, cuya suma de restantes vigentes queda en 0.
+    const listed = findIngredient(await listIngredientsE2(), ingredientId);
+    expect(listed.lots).toHaveLength(1);
+    expect(listed.lots[0].remainingQuantity).toBe(0);
+    expect(listed.lots[0].quantity).toBe(2);
+    expect(
+      listed.lots.reduce((total, current) => total + current.remainingQuantity, 0)
+    ).toBe(0);
+
+    // Y el descarte permanece en el historial.
+    const row = await lastDiscardRow();
+    expect(row.id).toBe(discarded.discard.id);
+    expect(row.lot_id).toBe(lot.id);
+    expect(row.quantity).toBe(2);
+    expect(await countInTable("discards")).toBe(1);
+  });
+
+  it("conserva el costo snapshot del lote aunque después entre una compra más cara", async () => {
+    const ingredientId = await createIngredient({
+      name: "Pollo descarte snapshot",
+      quantity: 4,
+      totalCost: 8000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    const discarded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 0.5,
+      reason: "Se derramó",
+    });
+
+    expect(discarded.discard.unitCost).toBe(2000);
+    expect(discarded.discard.totalLoss).toBe(1000);
+    expect(discarded.discard.remainingStock).toBe(3.5);
+
+    // Compra posterior mucho más cara: 2 kg a 20000 => 10000 $/kg. No debe
+    // revalorizar ni el descarte ya registrado ni el lote descartado.
+    await addPurchase(ingredientId, {
+      quantity: 2,
+      totalCost: 20000,
+      purchaseDate: "2026-12-03",
+      expirationDate: "2099-12-31",
+    });
+
+    const history = await listDiscardsApi();
+    const stored = history.find((entry) => entry.id === discarded.discard.id);
+    expect(stored?.unitCost).toBe(2000);
+    expect(stored?.totalLoss).toBe(1000);
+
+    const row = await lastDiscardRow();
+    expect(row.unit_cost).toBe(2000);
+    expect(row.total_loss).toBe(1000);
+
+    expect(await lotsInFifoOrder(ingredientId)).toEqual([
+      { id: lot.id, remaining_quantity: 3.5, unit_cost: 2000 },
+      { id: expect.any(Number), remaining_quantity: 2, unit_cost: 10000 },
+    ]);
+    // El lote original no cambió de costo por la compra nueva.
+    expect((await lotStockById(ingredientId, lot.id)).unit_cost).toBe(2000);
+  });
+
+  it("redondea el costo unitario a 6 decimales, la pérdida a 2 y la cantidad a 3", async () => {
+    // 10000 / 3 kg no es exacto: el alta guarda el costo a 6 decimales.
+    const ingredientId = await createIngredient({
+      name: "Queso descarte redondeo",
+      quantity: 3,
+      totalCost: 10000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+    expect(lot.unit_cost).toBe(3333.333333);
+
+    const half = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 0.5,
+      reason: "Enmohecido",
+    });
+
+    expect(half.discard.quantity).toBe(0.5);
+    expect(half.discard.unitCost).toBe(3333.333333);
+    // multiplyMoney(0.5, 3333.333333) = 1666.67 a 2 decimales.
+    expect(half.discard.totalLoss).toBe(1666.67);
+    expect(half.discard.remainingStock).toBe(2.5);
+
+    // La cantidad se persiste ya redondeada a 3 decimales: 0.1234 => 0.123,
+    // y es esa cantidad redondeada la que se descuenta y se valoriza.
+    const rounded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 0.1234,
+      reason: "Enmohecido",
+    });
+
+    expect(rounded.discard.quantity).toBe(0.123);
+    expect(rounded.discard.unitCost).toBe(3333.333333);
+    expect(rounded.discard.totalLoss).toBe(410);
+    expect(rounded.discard.remainingStock).toBe(2.377);
+
+    const row = await lastDiscardRow();
+    expect(row.id).toBe(rounded.discard.id);
+    expect(row.quantity).toBe(0.123);
+    expect(row.unit_cost).toBe(3333.333333);
+    expect(row.total_loss).toBe(410);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(
+      2.377
+    );
+  });
+
+  it("permite descartar un lote vencido (201) y descuenta su stock físico", async () => {
+    const ingredientId = await createIngredient({
+      name: "Crema vencida descarte",
+      quantity: 3,
+      totalCost: 6000,
+      purchaseDate: "2020-01-01",
+      expirationDate: "2020-01-06",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    const discarded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 1.25,
+      reason: "Vencida",
+    });
+
+    expect(discarded.discard.unitCost).toBe(2000);
+    expect(discarded.discard.totalLoss).toBe(2500);
+    expect(discarded.discard.remainingStock).toBe(1.75);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(
+      1.75
+    );
+  });
+
+  it("permite descartar un lote de un ingrediente inactivo (201)", async () => {
+    const ingredientId = await createIngredient({
+      name: "Pollo inactivo descarte",
+      quantity: 3,
+      totalCost: 6000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    await deactivateIngredient(ingredientId);
+    expect(
+      findIngredient(await listIngredientsE2(), ingredientId).active
+    ).toBe(false);
+
+    const discarded = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 1,
+      reason: "Baja por cierre",
+    });
+
+    expect(discarded.discard.ingredientId).toBe(ingredientId);
+    expect(discarded.discard.remainingStock).toBe(2);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(2);
+  });
+
+  it("rechaza descartar más que el stock del lote (409 con details) sin escribir nada", async () => {
+    const ingredientId = await createIngredient({
+      name: "Harina stock insuficiente",
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    const response = await postDiscard({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 2.5,
+      reason: "Vencida",
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_DISCARD_LOT_STOCK_ERROR,
+      details: {
+        ingredientId,
+        ingredientName: "Harina stock insuficiente",
+        lotId: lot.id,
+        requested: 2.5,
+        available: 2,
+        missing: 0.5,
+      },
+    });
+
+    // Cero escrituras: ni fila de descarte ni descuento parcial del lote.
+    expect(await countInTable("discards")).toBe(0);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(2);
+  });
+
+  it("rechaza ingredientId o lotId inválidos y productionId presente con 400, sin escribir", async () => {
+    const ingredientId = await createIngredient({
+      name: "Pasta ids descarte",
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    for (const invalidIngredientId of [undefined, null, 0, -5, 1.5, "abc"]) {
+      await expectDiscardError(
+        {
+          itemType: "ingredient",
+          ingredientId: invalidIngredientId,
+          lotId: lot.id,
+          quantity: 1,
+          reason: "Vencida",
+        },
+        400,
+        INVALID_DISCARD_INGREDIENT_ID_ERROR
+      );
+    }
+
+    for (const invalidLotId of [undefined, null, 0, -5, 1.5, "abc"]) {
+      await expectDiscardError(
+        {
+          itemType: "ingredient",
+          ingredientId,
+          lotId: invalidLotId,
+          quantity: 1,
+          reason: "Vencida",
+        },
+        400,
+        INVALID_DISCARD_LOT_ID_ERROR
+      );
+    }
+
+    // Un descarte de ingrediente no lleva producción: su presencia se rechaza
+    // como dato cruzado inválido, antes de validar motivo/fecha/notas.
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId,
+        lotId: lot.id,
+        productionId: 5,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId,
+        lotId: lot.id,
+        productionId: 5,
+        quantity: 1,
+      },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+
+    // Orden: los ids se validan antes que el dato cruzado.
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId: 0,
+        lotId: lot.id,
+        productionId: 5,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      400,
+      INVALID_DISCARD_INGREDIENT_ID_ERROR
+    );
+
+    // Ningún rechazo escribió nada.
+    expect(await countInTable("discards")).toBe(0);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(2);
+  });
+
+  it("valida motivo, notas y fecha del descarte de ingrediente con los mensajes de E5.2, sin escribir", async () => {
+    const ingredientId = await createIngredient({
+      name: "Salsa motivo descarte",
+      quantity: 2,
+      totalCost: 4000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    // Orden: motivo/fecha/notas se validan antes de la existencia en la base.
+    await expectDiscardError(
+      { itemType: "ingredient", ingredientId: 9999, lotId: 9999, quantity: 1 },
+      400,
+      INVALID_DISCARD_REASON_ERROR
+    );
+
+    const base = { itemType: "ingredient", ingredientId, lotId: lot.id, quantity: 1 };
+
+    await expectDiscardError(base, 400, INVALID_DISCARD_REASON_ERROR);
+    await expectDiscardError(
+      { ...base, reason: "   " },
+      400,
+      INVALID_DISCARD_REASON_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: 5 },
+      400,
+      INVALID_DISCARD_REASON_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: "a".repeat(201) },
+      400,
+      DISCARD_REASON_TOO_LONG_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: "Vencida", notes: 42 },
+      400,
+      INVALID_DISCARD_DATA_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: "Vencida", notes: "n".repeat(501) },
+      400,
+      DISCARD_NOTES_TOO_LONG_ERROR
+    );
+    await expectDiscardError(
+      { ...base, reason: "Vencida", discardedAt: "ayer" },
+      400,
+      INVALID_DISCARD_DISCARDED_AT_ERROR
+    );
+
+    expect(await countInTable("discards")).toBe(0);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(2);
+  });
+
+  it("responde 404 por ingrediente o lote inexistente, 400 por pertenencia y por cantidad inválida o demasiado chica, sin escribir", async () => {
+    const ingredientId = await createIngredient({
+      name: "Tomate existencia descarte",
+      quantity: 4,
+      totalCost: 8000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+    const otherIngredientId = await createIngredient({
+      name: "Cebolla existencia descarte",
+      quantity: 6,
+      totalCost: 12000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [otherLot] = await lotsInFifoOrder(otherIngredientId);
+
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId: 9999,
+        lotId: lot.id,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      404,
+      MISSING_DISCARD_INGREDIENT_ERROR
+    );
+    // `productionId: null` sí está permitido: no dispara el rechazo cruzado y
+    // el alta sigue su curso (acá corta en la existencia del ingrediente).
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId: 9999,
+        lotId: lot.id,
+        productionId: null,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      404,
+      MISSING_DISCARD_INGREDIENT_ERROR
+    );
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId,
+        lotId: 9999,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      404,
+      MISSING_DISCARD_LOT_ERROR
+    );
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId,
+        lotId: otherLot.id,
+        quantity: 1,
+        reason: "Vencida",
+      },
+      400,
+      DISCARD_LOT_INGREDIENT_MISMATCH_ERROR
+    );
+
+    for (const quantity of [
+      undefined,
+      null,
+      0,
+      -1,
+      "abc",
+      Number.POSITIVE_INFINITY,
+    ]) {
+      await expectDiscardError(
+        {
+          itemType: "ingredient",
+          ingredientId,
+          lotId: lot.id,
+          quantity,
+          reason: "Vencida",
+        },
+        400,
+        INVALID_DISCARD_INGREDIENT_QUANTITY_ERROR
+      );
+    }
+
+    // 0.0004 es positivo pero redondea a 0.000 a 3 decimales.
+    await expectDiscardError(
+      {
+        itemType: "ingredient",
+        ingredientId,
+        lotId: lot.id,
+        quantity: 0.0004,
+        reason: "Vencida",
+      },
+      400,
+      DISCARD_QUANTITY_TOO_SMALL_ERROR
+    );
+
+    // Ningún rechazo escribió nada ni descontó stock de ninguno de los lotes.
+    expect(await countInTable("discards")).toBe(0);
+    expect((await lotStockById(ingredientId, lot.id)).remaining_quantity).toBe(4);
+    expect(
+      (await lotStockById(otherIngredientId, otherLot.id)).remaining_quantity
+    ).toBe(6);
+  });
+
+  it("con dos descartes concurrentes sobre stock 1 nunca deja stock negativo ni filas duplicadas", async () => {
+    const ingredientId = await createIngredient({
+      name: "Sal descarte concurrente",
+      quantity: 1,
+      totalCost: 2000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    // ATENCIÓN: Miniflare puede serializar las escrituras de D1 y no siempre
+    // reproducir la carrera real. Por eso no se exige un ganador concreto: se
+    // verifica la invariante (stock final = inicial − aceptado, nunca negativo
+    // y como máximo una fila aceptada por cada 201).
+    const body = {
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 1,
+      reason: "Vencida",
+    };
+    const responses = await Promise.all([postDiscard(body), postDiscard(body)]);
+
+    let acceptedQuantity = 0;
+    let acceptedCount = 0;
+
+    for (const response of responses) {
+      if (response.status === 201) {
+        const payload = (await response.json()) as IngredientDiscardCreateApi;
+        acceptedQuantity += payload.discard.quantity;
+        acceptedCount += 1;
+        continue;
+      }
+
+      expect(response.status).toBe(409);
+      const payload = (await response.json()) as { error: string };
+      expect([
+        INSUFFICIENT_DISCARD_LOT_STOCK_ERROR,
+        DISCARD_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    expect(acceptedCount).toBeLessThanOrEqual(1);
+
+    const after = await lotStockById(ingredientId, lot.id);
+    expect(after.remaining_quantity).toBeGreaterThanOrEqual(0);
+    expect(after.remaining_quantity).toBe(1 - acceptedQuantity);
+    expect(await countInTable("discards")).toBe(acceptedCount);
+  });
+});
+
+describe("API de descartes de ingredientes: historial y filtros (etapa E5.4)", () => {
+  it("muestra el descarte de ingrediente creado por API en el historial con su unidad y lo separa por itemType", async () => {
+    const ingredientId = await createIngredient({
+      name: "Aceite descarte historial",
+      quantity: 4,
+      totalCost: 8000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    const ingredientDiscard = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 1,
+      reason: "Se derramó",
+      discardedAt: "2026-12-08T12:00:00.000Z",
+    });
+
+    // Descarte de vianda por API, para probar que el filtro por tipo separa.
+    const { recipeId } = await createSingleLotScenario();
+    const created = await produce({
+      recipeId,
+      portions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    const viandaDiscard = await discardVianda({
+      itemType: "vianda",
+      productionId: created.production.id,
+      quantity: 1,
+      reason: "Sobrante",
+      discardedAt: "2026-12-08T13:00:00.000Z",
+    });
+
+    const all = await listDiscardsApi();
+    expect(all.map((discard) => discard.id).sort((a, b) => a - b)).toEqual(
+      [ingredientDiscard.discard.id, viandaDiscard.discard.id].sort(
+        (a, b) => a - b
+      )
+    );
+
+    const ingredientRow = all.find(
+      (discard) => discard.id === ingredientDiscard.discard.id
+    );
+    expect(ingredientRow).toBeDefined();
+    expect(Object.keys(ingredientRow as DiscardHistoryApi).sort()).toEqual(
+      DISCARD_HISTORY_KEYS
+    );
+    expect(ingredientRow?.itemType).toBe("ingredient");
+    expect(ingredientRow?.productionId).toBeNull();
+    expect(ingredientRow?.recipeId).toBeNull();
+    expect(ingredientRow?.recipeName).toBeNull();
+    expect(ingredientRow?.ingredientId).toBe(ingredientId);
+    expect(ingredientRow?.ingredientName).toBe("Aceite descarte historial");
+    expect(ingredientRow?.unit).toBe("kg");
+    expect(ingredientRow?.lotId).toBe(lot.id);
+    expect(ingredientRow?.quantity).toBe(1);
+    expect(ingredientRow?.unitCost).toBe(2000);
+    expect(ingredientRow?.totalLoss).toBe(2000);
+    expect(ingredientRow?.reason).toBe("Se derramó");
+    expect(ingredientRow?.discardedAt).toBe("2026-12-08T12:00:00.000Z");
+    expect(ingredientRow?.notes).toBeNull();
+
+    // Con fila creada por API (no solo por SQL como en E5.2): aparece solo en
+    // su filtro y no en el de viandas.
+    const onlyIngredients = await listDiscardsApi("?itemType=ingredient");
+    expect(onlyIngredients.map((discard) => discard.id)).toEqual([
+      ingredientDiscard.discard.id,
+    ]);
+
+    const onlyViandas = await listDiscardsApi("?itemType=vianda");
+    expect(onlyViandas.map((discard) => discard.id)).toEqual([
+      viandaDiscard.discard.id,
+    ]);
+    expect(onlyViandas.map((discard) => discard.id)).not.toContain(
+      ingredientDiscard.discard.id
+    );
   });
 });
