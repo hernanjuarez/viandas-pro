@@ -1,3 +1,4 @@
+import { handleDashboard } from "./server/dashboard";
 import { handleDiscards } from "./server/discards";
 import { corsHeaders, json } from "./server/http";
 import { handleIngredient } from "./server/ingredient";
@@ -5,6 +6,7 @@ import { handleIngredients } from "./server/ingredients";
 import { handleProductions, handleViandas } from "./server/productions";
 import { handlePurchases } from "./server/purchases";
 import { handleRecipe, handleRecipes } from "./server/recipes";
+import { handleSale, handleSales } from "./server/sales";
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -58,6 +60,28 @@ export default {
 
     if (url.pathname === "/api/discards") {
       return handleDiscards(request, env);
+    }
+
+    // VENTAS (E6.1)
+    // GET lista el historial y POST registra una venta de viandas descontando
+    // stock por FIFO. La ruta con id es solo de lectura: la venta es inmutable en
+    // 1.0, así que PUT/DELETE/PATCH responden 405.
+    if (url.pathname === "/api/sales") {
+      return handleSales(request, env);
+    }
+
+    const saleIdMatch = url.pathname.match(/^\/api\/sales\/(\d+)$/);
+
+    if (saleIdMatch) {
+      return handleSale(request, env, Number(saleIdMatch[1]));
+    }
+
+    // DASHBOARD (E7.1)
+    // GET con filtros opcionales from/to (día argentino inclusivo). Calcula
+    // históricos por snapshot y métricas actuales de stock/alertas en una sola
+    // respuesta. Solo lectura: el resto de los métodos responde 405.
+    if (url.pathname === "/api/dashboard") {
+      return handleDashboard(request, env);
     }
 
     return json({ error: "Ruta no encontrada." }, 404);

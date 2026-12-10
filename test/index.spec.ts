@@ -6497,3 +6497,3893 @@ describe("API de descartes de ingredientes: historial y filtros (etapa E5.4)", (
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// E6.2: ventas de viandas (POST /api/sales, GET /api/sales, GET /api/sales/:id)
+// sobre el backend de E6.1. La venta es inmutable y descuenta stock FIFO de
+// producciones no vencidas. Los packs (kind: "pack") llegan en E6.3.
+// ---------------------------------------------------------------------------
+
+/**
+ * Mensajes del contrato de E6.1 tomados textualmente de `src/server/sales.ts`.
+ * Se repiten a propósito: si el backend los cambia sin actualizar el contrato,
+ * la prueba tiene que fallar.
+ */
+const SALE_SUCCESS_MESSAGE = "Venta registrada correctamente.";
+const INVALID_SALE_DATA_ERROR = "Revisá los datos de la venta.";
+const EMPTY_LINES_ERROR = "Agregá al menos una vianda a la venta.";
+const INVALID_SALE_LINE_ERROR = "Revisá los datos de cada línea de la venta.";
+const INVALID_SALE_QUANTITY_ERROR =
+  "La cantidad de viandas tiene que ser un número entero mayor a cero.";
+const NEGATIVE_PRICE_ERROR = "El precio unitario no puede ser negativo.";
+const DUPLICATE_VARIETY_ERROR =
+  "La misma variedad no puede repetirse en líneas distintas de una venta. Sumá las cantidades en una sola línea.";
+const SALE_CUSTOMER_NAME_TOO_LONG_ERROR =
+  "El nombre del cliente no puede superar los 120 caracteres.";
+const SALE_PAYMENT_METHOD_TOO_LONG_ERROR =
+  "La forma de pago no puede superar los 60 caracteres.";
+const SALE_CHANNEL_TOO_LONG_ERROR =
+  "El canal de venta no puede superar los 60 caracteres.";
+const SALE_NOTES_TOO_LONG_ERROR =
+  "Las notas no pueden superar los 500 caracteres.";
+const INVALID_SOLD_AT_ERROR =
+  "La fecha y hora de la venta no es válida. Usá una fecha con hora.";
+const MISSING_SALE_RECIPE_ERROR = "Una de las variedades elegidas no existe.";
+const INSUFFICIENT_VIANDAS_ERROR =
+  "No hay suficientes viandas disponibles para vender.";
+const SALE_STOCK_CHANGED_ERROR =
+  "El stock cambió mientras se registraba la venta. Revisá el stock e intentá de nuevo.";
+const SALE_METHOD_NOT_ALLOWED_ERROR = "Método no permitido.";
+const INVALID_SALE_FILTER_DATE_ERROR =
+  "La fecha del filtro no es válida. Usá el formato AAAA-MM-DD.";
+const INVALID_SALE_DATE_RANGE_ERROR =
+  "La fecha desde no puede ser posterior a la fecha hasta.";
+const MISSING_SALE_ERROR = "La venta no existe.";
+
+/**
+ * Claves exactas de la respuesta. `sale` del 201 y el detalle de GET comparten
+ * forma; el listado agrega `linesCount` y no trae `lines`.
+ */
+const SALE_KEYS = [
+  "channel",
+  "customerName",
+  "gain",
+  "id",
+  "lines",
+  "notes",
+  "paymentMethod",
+  "soldAt",
+  "totalAmount",
+  "totalCost",
+] as const;
+
+const SALE_LINE_KEYS = [
+  "components",
+  "description",
+  "id",
+  "kind",
+  "quantity",
+  "totalCost",
+  "totalPrice",
+  "unitPrice",
+] as const;
+
+const SALE_COMPONENT_KEYS = [
+  "productionId",
+  "quantity",
+  "recipeId",
+  "recipeName",
+  "totalCost",
+  "unitCost",
+] as const;
+
+const SALE_LIST_KEYS = [
+  "channel",
+  "customerName",
+  "gain",
+  "id",
+  "linesCount",
+  "notes",
+  "paymentMethod",
+  "soldAt",
+  "totalAmount",
+  "totalCost",
+] as const;
+
+type SaleComponentApi = {
+  productionId: number;
+  recipeId: number;
+  recipeName: string;
+  quantity: number;
+  unitCost: number;
+  totalCost: number;
+};
+
+type SaleLineApi = {
+  id: number;
+  kind: string;
+  description: string | null;
+  quantity: number;
+  unitPrice: number;
+  totalPrice: number;
+  totalCost: number;
+  components: SaleComponentApi[];
+};
+
+type SaleApi = {
+  id: number;
+  soldAt: string;
+  customerName: string | null;
+  paymentMethod: string | null;
+  channel: string | null;
+  notes: string | null;
+  totalAmount: number;
+  totalCost: number;
+  gain: number;
+  lines: SaleLineApi[];
+};
+
+type SaleCreateApi = { message: string; sale: SaleApi };
+
+type SaleListApi = {
+  id: number;
+  soldAt: string;
+  customerName: string | null;
+  paymentMethod: string | null;
+  channel: string | null;
+  notes: string | null;
+  totalAmount: number;
+  totalCost: number;
+  gain: number;
+  linesCount: number;
+};
+
+type SaleDbRow = {
+  id: number;
+  sold_at: string;
+  customer_name: string | null;
+  payment_method: string | null;
+  channel: string | null;
+  notes: string | null;
+  total_amount: number;
+  total_cost: number;
+  created_at: string;
+};
+
+type SaleLineDbRow = {
+  id: number;
+  sale_id: number;
+  kind: string;
+  description: string | null;
+  quantity: number;
+  unit_price: number;
+  total_price: number;
+  total_cost: number;
+};
+
+type SaleComponentDbRow = {
+  id: number;
+  sale_line_id: number;
+  production_id: number;
+  quantity: number;
+  unit_cost: number;
+  total_cost: number;
+};
+
+async function postSale(body: unknown): Promise<Response> {
+  return postJson("/api/sales", body);
+}
+
+/** Alta por API que debe responder 201; devuelve el cuerpo ya tipado. */
+async function sellVianda(
+  body: Record<string, unknown>
+): Promise<SaleCreateApi> {
+  const response = await postSale(body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as SaleCreateApi;
+}
+
+/** Alta que debe fallar con un estado y un mensaje exactos. */
+async function expectSaleError(
+  body: unknown,
+  status: number,
+  error: string
+): Promise<void> {
+  const response = await postSale(body);
+
+  expect(response.status).toBe(status);
+  // `toEqual` sobre el cuerpo completo también detecta detalles/SQL filtrados.
+  expect(await response.json()).toEqual({ error });
+}
+
+async function listSalesApi(query = ""): Promise<SaleListApi[]> {
+  const response = await api(`/api/sales${query}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as SaleListApi[];
+}
+
+async function saleDetailResponse(id: number | string): Promise<Response> {
+  return api(`/api/sales/${id}`);
+}
+
+async function readSaleDetail(id: number): Promise<SaleApi> {
+  const response = await saleDetailResponse(id);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as SaleApi;
+}
+
+/** Fila de `sales` tal cual quedó en la base. */
+async function saleRow(id: number): Promise<SaleDbRow | null> {
+  return env.viandas_pro_db
+    .prepare("SELECT * FROM sales WHERE id = ?")
+    .bind(id)
+    .first<SaleDbRow>();
+}
+
+/** Líneas de una venta en orden de id (que es el orden de respuesta del alta). */
+async function linesOfSale(saleId: number): Promise<SaleLineDbRow[]> {
+  const { results } = await env.viandas_pro_db
+    .prepare("SELECT * FROM sale_lines WHERE sale_id = ? ORDER BY id ASC")
+    .bind(saleId)
+    .all<SaleLineDbRow>();
+
+  return results;
+}
+
+/** Componentes de una línea en orden de id. */
+async function componentsOfLine(lineId: number): Promise<SaleComponentDbRow[]> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      "SELECT * FROM sale_line_components WHERE sale_line_id = ? ORDER BY id ASC"
+    )
+    .bind(lineId)
+    .all<SaleComponentDbRow>();
+
+  return results;
+}
+
+describe("API de ventas: alta de viandas (etapa E6.1)", () => {
+  it("registra una venta simple y fija el contrato, los ids reales y el stock", async () => {
+    const recipeId = await insertRecipeWithLines(
+      "Guiso de lentejas",
+      1,
+      [],
+      5,
+      1
+    );
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+
+    const created = await sellVianda({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      customerName: "  Ana  ",
+      paymentMethod: "efectivo",
+      channel: "mostrador",
+      notes: "  Sin sal  ",
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 5000 }],
+    });
+
+    expect(Object.keys(created).sort()).toEqual(["message", "sale"]);
+    expect(created.message).toBe(SALE_SUCCESS_MESSAGE);
+
+    const sale = created.sale;
+    expect(Object.keys(sale).sort()).toEqual([...SALE_KEYS]);
+    // RETURNING en batch: el id de la venta y de la línea son enteros > 0.
+    expect(typeof sale.id).toBe("number");
+    expect(sale.id).toBeGreaterThan(0);
+    expect(sale.soldAt).toBe("2026-12-02T12:00:00.000Z");
+    expect(sale.customerName).toBe("Ana");
+    expect(sale.paymentMethod).toBe("efectivo");
+    expect(sale.channel).toBe("mostrador");
+    expect(sale.notes).toBe("Sin sal");
+    expect(sale.totalAmount).toBe(10000);
+    expect(sale.totalCost).toBe(4000);
+    expect(sale.gain).toBe(6000);
+    expect(sale.lines).toHaveLength(1);
+
+    const line = sale.lines[0];
+    expect(Object.keys(line).sort()).toEqual([...SALE_LINE_KEYS]);
+    expect(typeof line.id).toBe("number");
+    expect(line.id).toBeGreaterThan(0);
+    expect(line.kind).toBe("vianda");
+    expect(line.description).toBeNull();
+    expect(line.quantity).toBe(2);
+    expect(line.unitPrice).toBe(5000);
+    expect(line.totalPrice).toBe(10000);
+    expect(line.totalCost).toBe(4000);
+    expect(line.components).toHaveLength(1);
+
+    const component = line.components[0];
+    expect(Object.keys(component).sort()).toEqual([...SALE_COMPONENT_KEYS]);
+    expect(component.productionId).toBe(productionId);
+    expect(component.recipeId).toBe(recipeId);
+    expect(component.recipeName).toBe("Guiso de lentejas");
+    // 2 porciones sobre una línea de 2 => proporción 1.
+    expect(component.quantity).toBe(1);
+    expect(component.unitCost).toBe(2000);
+    expect(component.totalCost).toBe(4000);
+
+    // Los ids de la respuesta corresponden a filas reales de la base.
+    const storedSale = await saleRow(sale.id);
+    expect(storedSale).not.toBeNull();
+    expect(storedSale?.total_amount).toBe(10000);
+    expect(storedSale?.total_cost).toBe(4000);
+    expect(storedSale?.customer_name).toBe("Ana");
+    expect(storedSale?.payment_method).toBe("efectivo");
+    expect(storedSale?.channel).toBe("mostrador");
+    expect(storedSale?.notes).toBe("Sin sal");
+    expect(storedSale?.sold_at).toBe("2026-12-02T12:00:00.000Z");
+
+    const lines = await linesOfSale(sale.id);
+    expect(lines.map((row) => row.id)).toEqual([line.id]);
+    expect(lines[0].sale_id).toBe(sale.id);
+    expect(lines[0].kind).toBe("vianda");
+    expect(lines[0].quantity).toBe(2);
+    expect(lines[0].unit_price).toBe(5000);
+    expect(lines[0].total_price).toBe(10000);
+    expect(lines[0].total_cost).toBe(4000);
+
+    const components = await componentsOfLine(line.id);
+    expect(components).toHaveLength(1);
+    expect(components[0].production_id).toBe(productionId);
+    expect(components[0].quantity).toBe(1);
+    expect(components[0].unit_cost).toBe(2000);
+    expect(components[0].total_cost).toBe(4000);
+
+    // Stock descontado exacto.
+    expect((await productionRow(productionId))?.remaining_portions).toBe(3);
+  });
+
+  it("vende entre dos producciones FIFO y reparte el costo por componente", async () => {
+    const recipeId = await insertRecipeWithLines("Milanesas", 1, [], 5, 1);
+    const older = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 1000,
+    });
+    const newer = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-05T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 7500,
+      costPerPortion: 1500,
+    });
+
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 3, unitPrice: 5000 }],
+    });
+
+    const line = created.sale.lines[0];
+    expect(line.components).toHaveLength(2);
+    const [first, second] = line.components;
+
+    // Orden FIFO: primero la producción más antigua.
+    expect(first.productionId).toBe(older);
+    expect(second.productionId).toBe(newer);
+
+    // La proporción se guarda SIN redondear: 2/3 y 1/3 de la línea.
+    expect(first.quantity).toBeCloseTo(2 / 3, 12);
+    expect(second.quantity).toBeCloseTo(1 / 3, 12);
+    // Reconstrucción: proporción × cantidad de la línea ≈ porciones consumidas.
+    expect(first.quantity * line.quantity).toBeCloseTo(2, 9);
+    expect(second.quantity * line.quantity).toBeCloseTo(1, 9);
+
+    expect(first.unitCost).toBe(1000);
+    expect(first.totalCost).toBe(2000);
+    expect(second.unitCost).toBe(1500);
+    expect(second.totalCost).toBe(1500);
+
+    expect(line.totalCost).toBe(3500);
+    expect(created.sale.totalAmount).toBe(15000);
+    expect(created.sale.totalCost).toBe(3500);
+    expect(created.sale.gain).toBe(11500);
+
+    expect((await productionRow(older))?.remaining_portions).toBe(0);
+    expect((await productionRow(newer))?.remaining_portions).toBe(4);
+
+    const storedComponents = await componentsOfLine(line.id);
+    expect(storedComponents.map((row) => row.production_id)).toEqual([
+      older,
+      newer,
+    ]);
+    expect(storedComponents[0].quantity).toBeCloseTo(2 / 3, 12);
+    expect(storedComponents[1].quantity).toBeCloseTo(1 / 3, 12);
+    expect(storedComponents.map((row) => row.total_cost)).toEqual([2000, 1500]);
+  });
+
+  it("registra una venta mixta sin cruzar líneas ni producciones", async () => {
+    const polloRecipe = await insertRecipeWithLines(
+      "Pollo al horno",
+      1,
+      [],
+      5,
+      1
+    );
+    const arrozRecipe = await insertRecipeWithLines(
+      "Arroz primavera",
+      1,
+      [],
+      5,
+      1
+    );
+    const polloProd = await insertProductionDirect({
+      recipeId: polloRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 6000,
+      costPerPortion: 1200,
+    });
+    const arrozProd = await insertProductionDirect({
+      recipeId: arrozRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-02T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 3000,
+      costPerPortion: 600,
+    });
+
+    // Pedido invertido respecto del FIFO global: la línea de arroz va primero.
+    const created = await sellVianda({
+      lines: [
+        { kind: "vianda", recipeId: arrozRecipe, quantity: 2, unitPrice: 3000 },
+        { kind: "vianda", recipeId: polloRecipe, quantity: 3, unitPrice: 4000 },
+      ],
+    });
+
+    const sale = created.sale;
+    expect(sale.lines).toHaveLength(2);
+    const [arrozLine, polloLine] = sale.lines;
+
+    expect(arrozLine.components).toHaveLength(1);
+    expect(arrozLine.components[0].productionId).toBe(arrozProd);
+    expect(arrozLine.components[0].recipeId).toBe(arrozRecipe);
+    expect(arrozLine.components[0].unitCost).toBe(600);
+    expect(arrozLine.components[0].totalCost).toBe(1200);
+    expect(arrozLine.totalCost).toBe(1200);
+
+    expect(polloLine.components).toHaveLength(1);
+    expect(polloLine.components[0].productionId).toBe(polloProd);
+    expect(polloLine.components[0].recipeId).toBe(polloRecipe);
+    expect(polloLine.components[0].unitCost).toBe(1200);
+    expect(polloLine.components[0].totalCost).toBe(3600);
+    expect(polloLine.totalCost).toBe(3600);
+
+    expect(sale.totalAmount).toBe(6000 + 12000);
+    expect(sale.totalCost).toBe(1200 + 3600);
+    expect(sale.gain).toBe(18000 - 4800);
+
+    // Cada componente queda asociado a su propia línea y producción en la base.
+    const dbLines = await linesOfSale(sale.id);
+    expect(dbLines.map((row) => row.id)).toEqual([arrozLine.id, polloLine.id]);
+
+    const arrozComponents = await componentsOfLine(arrozLine.id);
+    expect(arrozComponents.map((row) => row.production_id)).toEqual([
+      arrozProd,
+    ]);
+    expect(arrozComponents.map((row) => row.unit_cost)).toEqual([600]);
+
+    const polloComponents = await componentsOfLine(polloLine.id);
+    expect(polloComponents.map((row) => row.production_id)).toEqual([
+      polloProd,
+    ]);
+    expect(polloComponents.map((row) => row.unit_cost)).toEqual([1200]);
+
+    expect((await productionRow(arrozProd))?.remaining_portions).toBe(3);
+    expect((await productionRow(polloProd))?.remaining_portions).toBe(2);
+  });
+
+  it("acepta precio 0 (cortesía) y guarda una ganancia negativa con precio bajo", async () => {
+    const recipeId = await insertRecipeWithLines(
+      "Vianda cortesía",
+      1,
+      [],
+      5,
+      1
+    );
+    await insertProductionDirect({
+      recipeId,
+      portions: 4,
+      remainingPortions: 4,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 4000,
+      costPerPortion: 2000,
+    });
+
+    const zero = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 0 }],
+    });
+    expect(zero.sale.totalAmount).toBe(0);
+    expect(zero.sale.totalCost).toBe(2000);
+    expect(zero.sale.gain).toBe(-2000);
+    expect((await saleRow(zero.sale.id))?.total_amount).toBe(0);
+    expect((await saleRow(zero.sale.id))?.total_cost).toBe(2000);
+
+    const cheap = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 500 }],
+    });
+    expect(cheap.sale.totalAmount).toBe(1000);
+    expect(cheap.sale.totalCost).toBe(4000);
+    expect(cheap.sale.gain).toBe(-3000);
+
+    const history = await listSalesApi();
+    const storedCheap = history.find((row) => row.id === cheap.sale.id);
+    expect(storedCheap?.gain).toBe(-3000);
+  });
+
+  it("vende una vianda de una receta que luego se desactivó", async () => {
+    const recipeId = await insertRecipeWithLines(
+      "Receta desactivada",
+      1,
+      [],
+      5,
+      0
+    );
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 1000,
+    });
+
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 3000 }],
+    });
+
+    expect(created.sale.lines[0].components[0].recipeId).toBe(recipeId);
+    expect(created.sale.lines[0].components[0].recipeName).toBe(
+      "Receta desactivada"
+    );
+    expect((await productionRow(productionId))?.remaining_portions).toBe(1);
+  });
+
+  it("excluye producciones vencidas del stock vendible y no las consume", async () => {
+    const recipeId = await insertRecipeWithLines("Receta vencida", 1, [], 5, 1);
+    const valid = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+    const expired = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-10-01T12:00:00.000Z",
+      expirationDate: "2020-01-01",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+
+    // La porción vigente se vende; la vencida (más vieja) no se consume.
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 5000 }],
+    });
+    expect(created.sale.lines[0].components).toHaveLength(1);
+    expect(created.sale.lines[0].components[0].productionId).toBe(valid);
+    expect((await productionRow(valid))?.remaining_portions).toBe(0);
+    expect((await productionRow(expired))?.remaining_portions).toBe(5);
+
+    // Queda solo stock vencido: la venta se rechaza e informa available 0.
+    const response = await postSale({
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 5000 }],
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId,
+          recipeName: "Receta vencida",
+          requested: 1,
+          available: 0,
+          missing: 1,
+        },
+      ],
+    });
+    expect(await countInTable("sales")).toBe(1);
+    expect((await productionRow(expired))?.remaining_portions).toBe(5);
+  });
+
+  it("conserva el costo y la ganancia aunque después aparezca una producción más cara", async () => {
+    const recipeId = await insertRecipeWithLines("Snapshot", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 4000 }],
+    });
+    expect(created.sale.totalCost).toBe(2000);
+    expect(created.sale.gain).toBe(6000);
+
+    // Producción posterior mucho más cara: 8 porciones a 5000.
+    const expensive = await insertProductionDirect({
+      recipeId,
+      portions: 8,
+      remainingPortions: 8,
+      producedAt: "2026-12-05T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 40000,
+      costPerPortion: 5000,
+    });
+
+    const detail = await readSaleDetail(created.sale.id);
+    expect(detail.totalCost).toBe(2000);
+    expect(detail.gain).toBe(6000);
+    expect(detail.lines[0].components[0].unitCost).toBe(1000);
+    expect(detail.lines[0].components[0].productionId).toBe(productionId);
+    expect((await saleRow(created.sale.id))?.total_cost).toBe(2000);
+
+    expect((await productionRow(productionId))?.remaining_portions).toBe(3);
+    expect((await productionRow(expensive))?.remaining_portions).toBe(8);
+  });
+});
+
+describe("API de ventas: validaciones de stock y rollback (etapa E6.1)", () => {
+  it("responde 409 con details y no escribe cuando falta stock en una variedad", async () => {
+    const recipeId = await insertRecipeWithLines("Faltante", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 5, unitPrice: 3000 }],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId,
+          recipeName: "Faltante",
+          requested: 5,
+          available: 2,
+          missing: 3,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+    expect((await productionRow(productionId))?.remaining_portions).toBe(2);
+  });
+
+  it("informa todas las variedades faltantes sin escribir nada", async () => {
+    const a = await insertRecipeWithLines("Variedad A", 1, [], 5, 1);
+    const b = await insertRecipeWithLines("Variedad B", 1, [], 5, 1);
+    const prodA = await insertProductionDirect({
+      recipeId: a,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+    const prodB = await insertProductionDirect({
+      recipeId: b,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      lines: [
+        { kind: "vianda", recipeId: a, quantity: 3, unitPrice: 1000 },
+        { kind: "vianda", recipeId: b, quantity: 4, unitPrice: 1000 },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: a,
+          recipeName: "Variedad A",
+          requested: 3,
+          available: 1,
+          missing: 2,
+        },
+        {
+          recipeId: b,
+          recipeName: "Variedad B",
+          requested: 4,
+          available: 1,
+          missing: 3,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect((await productionRow(prodA))?.remaining_portions).toBe(1);
+    expect((await productionRow(prodB))?.remaining_portions).toBe(1);
+  });
+
+  it("revierte la venta completa cuando la segunda línea no tiene stock", async () => {
+    const ok = await insertRecipeWithLines("Con stock", 1, [], 5, 1);
+    const missing = await insertRecipeWithLines("Sin stock", 1, [], 5, 1);
+    const okProd = await insertProductionDirect({
+      recipeId: ok,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+    const missingProd = await insertProductionDirect({
+      recipeId: missing,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      lines: [
+        { kind: "vianda", recipeId: ok, quantity: 2, unitPrice: 5000 },
+        { kind: "vianda", recipeId: missing, quantity: 5, unitPrice: 5000 },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: missing,
+          recipeName: "Sin stock",
+          requested: 5,
+          available: 1,
+          missing: 4,
+        },
+      ],
+    });
+
+    // Rollback total: ni cabecera, ni líneas, ni componentes, ni stock tocado.
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+    expect((await productionRow(okProd))?.remaining_portions).toBe(5);
+    expect((await productionRow(missingProd))?.remaining_portions).toBe(1);
+  });
+});
+
+describe("API de ventas: validaciones de entrada (etapa E6.1)", () => {
+  it("rechaza JSON malformado o un cuerpo que no es objeto", async () => {
+    const malformed = await SELF.fetch(`${BASE_URL}/api/sales`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{no es json",
+    });
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: INVALID_SALE_DATA_ERROR });
+
+    for (const body of [null, [], "texto", 42]) {
+      await expectSaleError(body, 400, INVALID_SALE_DATA_ERROR);
+    }
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza una venta sin líneas o con lines que no es un array", async () => {
+    const base = { soldAt: "2026-12-02T12:00:00.000Z" };
+
+    await expectSaleError({ ...base, lines: [] }, 400, EMPTY_LINES_ERROR);
+    await expectSaleError({ ...base }, 400, EMPTY_LINES_ERROR);
+    await expectSaleError({ ...base, lines: "no" }, 400, EMPTY_LINES_ERROR);
+    await expectSaleError({ ...base, lines: null }, 400, EMPTY_LINES_ERROR);
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza una línea que no es objeto, un kind inválido y el pack de esta etapa", async () => {
+    const recipeId = await insertRecipeWithLines("Receta línea", 1, [], 5, 1);
+
+    await expectSaleError({ lines: [42] }, 400, INVALID_SALE_LINE_ERROR);
+    await expectSaleError({ lines: [null] }, 400, INVALID_SALE_LINE_ERROR);
+    await expectSaleError({ lines: [[]] }, 400, INVALID_SALE_LINE_ERROR);
+    await expectSaleError(
+      { lines: [{ kind: "otro", recipeId, quantity: 1, unitPrice: 1000 }] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [{ kind: "pack", recipeId, quantity: 1, unitPrice: 1000 }] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza recipeId inválido (0, negativo, decimal o no numérico)", async () => {
+    for (const recipeId of [0, -1, 1.5, "1", null, undefined]) {
+      await expectSaleError(
+        { lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza quantity inválida (0, negativa, decimal o no numérica)", async () => {
+    for (const quantity of [0, -1, 1.5, "2", null, undefined]) {
+      await expectSaleError(
+        { lines: [{ kind: "vianda", recipeId: 1, quantity, unitPrice: 1000 }] },
+        400,
+        INVALID_SALE_QUANTITY_ERROR
+      );
+    }
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza unitPrice negativo o no numérico", async () => {
+    await expectSaleError(
+      { lines: [{ kind: "vianda", recipeId: 1, quantity: 1, unitPrice: -1 }] },
+      400,
+      NEGATIVE_PRICE_ERROR
+    );
+
+    for (const unitPrice of ["1000", null, undefined, Number.NaN]) {
+      await expectSaleError(
+        { lines: [{ kind: "vianda", recipeId: 1, quantity: 1, unitPrice }] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza la misma variedad repetida en líneas distintas sin escribir", async () => {
+    const recipeId = await insertRecipeWithLines("Repetida", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    await expectSaleError(
+      {
+        lines: [
+          { kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 },
+          { kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 },
+        ],
+      },
+      400,
+      DUPLICATE_VARIETY_ERROR
+    );
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+
+  it("rechaza textos no-string o que superan los límites, y acepta el borde exacto", async () => {
+    const recipeId = await insertRecipeWithLines("Texto", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+    const line = [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }];
+
+    await expectSaleError(
+      { lines: line, customerName: 42 },
+      400,
+      SALE_CUSTOMER_NAME_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, customerName: "c".repeat(121) },
+      400,
+      SALE_CUSTOMER_NAME_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, paymentMethod: 42 },
+      400,
+      SALE_PAYMENT_METHOD_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, paymentMethod: "p".repeat(61) },
+      400,
+      SALE_PAYMENT_METHOD_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, channel: 42 },
+      400,
+      SALE_CHANNEL_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, channel: "x".repeat(61) },
+      400,
+      SALE_CHANNEL_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, notes: 42 },
+      400,
+      SALE_NOTES_TOO_LONG_ERROR
+    );
+    await expectSaleError(
+      { lines: line, notes: "n".repeat(501) },
+      400,
+      SALE_NOTES_TOO_LONG_ERROR
+    );
+
+    // Borde válido: justo en el límite se acepta y se recorta el espacio.
+    const boundary = await sellVianda({
+      lines: line,
+      customerName: "c".repeat(120),
+      paymentMethod: "p".repeat(60),
+      channel: "x".repeat(60),
+      notes: "n".repeat(500),
+    });
+    expect(boundary.sale.customerName).toHaveLength(120);
+    expect(boundary.sale.paymentMethod).toHaveLength(60);
+    expect(boundary.sale.channel).toHaveLength(60);
+    expect(boundary.sale.notes).toHaveLength(500);
+
+    expect(await countInTable("sales")).toBe(1);
+  });
+
+  it("rechaza una soldAt inválida sin escribir", async () => {
+    const line = [{ kind: "vianda", recipeId: 1, quantity: 1, unitPrice: 1000 }];
+
+    for (const soldAt of ["ayer", "2026-13-40T99:99", 123, true]) {
+      await expectSaleError({ soldAt, lines: line }, 400, INVALID_SOLD_AT_ERROR);
+    }
+
+    expect(await countInTable("sales")).toBe(0);
+  });
+});
+
+describe("API de ventas: 404 y métodos no permitidos (etapa E6.1)", () => {
+  it("responde 404 con una receta inexistente mezclada con una válida sin escribir", async () => {
+    const recipeId = await insertRecipeWithLines("Existe", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      lines: [
+        { kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 },
+        { kind: "vianda", recipeId: 9999, quantity: 1, unitPrice: 1000 },
+      ],
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_SALE_RECIPE_ERROR });
+    expect(await countInTable("sales")).toBe(0);
+    expect((await productionRow(productionId))?.remaining_portions).toBe(5);
+  });
+
+  it("responde 404 al consultar una venta inexistente", async () => {
+    const response = await saleDetailResponse(9999);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_SALE_ERROR });
+  });
+
+  it("responde 405 a métodos no permitidos en /api/sales y /api/sales/:id", async () => {
+    for (const method of ["PUT", "DELETE", "PATCH"]) {
+      const response = await api("/api/sales", { method });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: SALE_METHOD_NOT_ALLOWED_ERROR,
+      });
+    }
+
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const response = await api("/api/sales/1", {
+        method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({}),
+      });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: SALE_METHOD_NOT_ALLOWED_ERROR,
+      });
+    }
+  });
+});
+
+describe("API de ventas: soldAt (etapa E6.1)", () => {
+  it("usa la hora actual en ISO UTC cuando soldAt no se envía", async () => {
+    const recipeId = await insertRecipeWithLines("Ahora", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    const before = Date.now();
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }],
+    });
+    const after = Date.now();
+
+    const soldAtMs = Date.parse(created.sale.soldAt);
+    expect(created.sale.soldAt.endsWith("Z")).toBe(true);
+    expect(Number.isNaN(soldAtMs)).toBe(false);
+    expect(soldAtMs).toBeGreaterThanOrEqual(before - 1000);
+    expect(soldAtMs).toBeLessThanOrEqual(after + 1000);
+  });
+
+  it("interpreta datetime-local como hora argentina y convierte ISO con zona a UTC", async () => {
+    const recipeId = await insertRecipeWithLines("Fechas", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    // 21:30 ART = 00:30 UTC del día siguiente.
+    const local = await sellVianda({
+      soldAt: "2026-12-01T21:30",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }],
+    });
+    expect(local.sale.soldAt).toBe("2026-12-02T00:30:00.000Z");
+
+    // 14:35 -03:00 = 17:35 UTC (mismo instante, convertido a UTC).
+    const zoned = await sellVianda({
+      soldAt: "2026-12-01T14:35:00-03:00",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }],
+    });
+    expect(zoned.sale.soldAt).toBe("2026-12-01T17:35:00.000Z");
+  });
+});
+
+describe("API de ventas: historial y detalle (etapa E6.1)", () => {
+  it("lista las ventas de la más reciente a la más antigua con gain y linesCount", async () => {
+    const recipeId = await insertRecipeWithLines("Historial", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    const older = await sellVianda({
+      soldAt: "2026-12-01T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 3000 }],
+    });
+    const newer = await sellVianda({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 3000 }],
+    });
+
+    const history = await listSalesApi();
+
+    expect(history.map((row) => row.id)).toEqual([
+      newer.sale.id,
+      older.sale.id,
+    ]);
+    for (const row of history) {
+      expect(Object.keys(row).sort()).toEqual([...SALE_LIST_KEYS]);
+    }
+
+    const newest = history[0];
+    expect(newest.soldAt).toBe("2026-12-02T12:00:00.000Z");
+    expect(newest.totalAmount).toBe(6000);
+    expect(newest.totalCost).toBe(2000);
+    expect(newest.gain).toBe(4000);
+    expect(newest.linesCount).toBe(1);
+  });
+
+  it("filtra por día argentino inclusivo y valida fechas y rango", async () => {
+    const recipeId = await insertRecipeWithLines("Filtros", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    // 02:30Z del 2/12 es 23:30 ART del 1/12 (día argentino anterior).
+    const lateNight = await sellVianda({
+      soldAt: "2026-12-02T02:30:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }],
+    });
+    // 12:00Z del 2/12 es 09:00 ART del 2/12.
+    const midday = await sellVianda({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 1000 }],
+    });
+
+    const day1 = await listSalesApi("?from=2026-12-01&to=2026-12-01");
+    expect(day1.map((row) => row.id)).toEqual([lateNight.sale.id]);
+
+    const day2 = await listSalesApi("?from=2026-12-02&to=2026-12-02");
+    expect(day2.map((row) => row.id)).toEqual([midday.sale.id]);
+
+    const both = await listSalesApi("?from=2026-12-01&to=2026-12-02");
+    expect(both.map((row) => row.id)).toEqual([
+      midday.sale.id,
+      lateNight.sale.id,
+    ]);
+
+    for (const query of ["?from=2026-13-01", "?to=ayer", "?from=2026-12-32"]) {
+      const response = await api(`/api/sales${query}`);
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: INVALID_SALE_FILTER_DATE_ERROR,
+      });
+    }
+
+    const inverted = await api("/api/sales?from=2026-12-09&to=2026-12-08");
+    expect(inverted.status).toBe(400);
+    expect(await inverted.json()).toEqual({
+      error: INVALID_SALE_DATE_RANGE_ERROR,
+    });
+  });
+
+  it("devuelve [] sin ventas y el detalle coincide con la respuesta del alta", async () => {
+    expect(await listSalesApi()).toEqual([]);
+
+    const recipeId = await insertRecipeWithLines("Detalle", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    const created = await sellVianda({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      customerName: "Cliente",
+      paymentMethod: "transferencia",
+      channel: "WhatsApp",
+      notes: "Retira 20hs",
+      lines: [{ kind: "vianda", recipeId, quantity: 3, unitPrice: 2500 }],
+    });
+
+    const detail = await readSaleDetail(created.sale.id);
+
+    expect(detail).toEqual(created.sale);
+    expect(Object.keys(detail).sort()).toEqual([...SALE_KEYS]);
+  });
+});
+
+describe("API de ventas: concurrencia e interacción con stock (etapa E6.1)", () => {
+  it("dos ventas simultáneas por la última porción dejan como máximo un 201 y stock no negativo", async () => {
+    const recipeId = await insertRecipeWithLines("Concurrente", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const body = {
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 3000 }],
+    };
+
+    // ATENCIÓN: Miniflare puede serializar las escrituras de D1 y no reproducir
+    // la carrera real. Por eso no se exige un ganador concreto: se verifican las
+    // invariantes (stock final = inicial − aceptado, nunca negativo y como máximo
+    // una fila por 201).
+    const responses = await Promise.all([postSale(body), postSale(body)]);
+
+    let accepted = 0;
+
+    for (const response of responses) {
+      if (response.status === 201) {
+        accepted += 1;
+        continue;
+      }
+
+      expect(response.status).toBe(409);
+      const payload = (await response.json()) as { error: string };
+      expect([
+        INSUFFICIENT_VIANDAS_ERROR,
+        SALE_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    expect(accepted).toBeLessThanOrEqual(1);
+
+    const remaining = (await productionRow(productionId))?.remaining_portions ?? -1;
+    expect(remaining).toBeGreaterThanOrEqual(0);
+    expect(remaining).toBe(1 - accepted);
+    expect(await countInTable("sales")).toBe(accepted);
+    expect(await countInTable("sale_lines")).toBe(accepted);
+  });
+
+  it("una venta y un descarte simultáneos sobre la misma producción no dejan stock negativo", async () => {
+    const recipeId = await insertRecipeWithLines(
+      "Venta vs descarte",
+      1,
+      [],
+      5,
+      1
+    );
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const saleBody = {
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 3000 }],
+    };
+    const discardBody = {
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Roto",
+    };
+
+    const [saleResponse, discardResponse] = await Promise.all([
+      postSale(saleBody),
+      postDiscard(discardBody),
+    ]);
+
+    let acceptedSale = 0;
+    if (saleResponse.status === 201) {
+      acceptedSale = 1;
+    } else {
+      expect(saleResponse.status).toBe(409);
+      const payload = (await saleResponse.json()) as { error: string };
+      expect([
+        INSUFFICIENT_VIANDAS_ERROR,
+        SALE_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    let acceptedDiscard = 0;
+    if (discardResponse.status === 201) {
+      acceptedDiscard = 1;
+    } else {
+      expect(discardResponse.status).toBe(409);
+      const payload = (await discardResponse.json()) as { error: string };
+      expect([
+        INSUFFICIENT_DISCARD_STOCK_ERROR,
+        DISCARD_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    const remaining = (await productionRow(productionId))?.remaining_portions ?? -1;
+    expect(remaining).toBeGreaterThanOrEqual(0);
+    expect(remaining).toBe(1 - acceptedSale - acceptedDiscard);
+    expect(await countInTable("sales")).toBe(acceptedSale);
+    expect(await countInTable("discards")).toBe(acceptedDiscard);
+  });
+
+  it("tras vender todo, la producción sale de /api/viandas, sigue en el historial y no se puede descartar lo vendido", async () => {
+    const recipeId = await insertRecipeWithLines("Se vende todo", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 4000,
+      costPerPortion: 2000,
+    });
+
+    const created = await sellVianda({
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 5000 }],
+    });
+    expect((await productionRow(productionId))?.remaining_portions).toBe(0);
+    expect(created.sale.totalAmount).toBe(10000);
+
+    // Ya no está en el stock vendible, pero sigue en el historial de producción.
+    const viandas = await listViandas();
+    expect(viandas.map((vianda) => vianda.id)).not.toContain(productionId);
+
+    const productions = await listProductions();
+    expect(productions.map((production) => production.id)).toContain(
+      productionId
+    );
+
+    // Lo vendido no se puede descartar: no queda stock en esa producción.
+    const discardResponse = await postDiscard({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Intentar descartar lo vendido",
+    });
+    expect(discardResponse.status).toBe(409);
+    const payload = (await discardResponse.json()) as { error: string };
+    expect(payload.error).toBe(INSUFFICIENT_DISCARD_STOCK_ERROR);
+    expect(await countInTable("discards")).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E6.4: QA integral de packs (kind: "pack") sobre el backend E6.3. Reutiliza
+// los mensajes y helpers de E6.2 (postSale, expectSaleError, saleRow,
+// linesOfSale, componentsOfLine, productionRow, countInTable, postDiscard).
+// Este bloque es un append PURO: no modifica ni debilita ninguna prueba previa.
+// ---------------------------------------------------------------------------
+
+/** Alta de venta con pack(es) que debe responder 201; devuelve el cuerpo tipado. */
+async function sellPack(body: Record<string, unknown>): Promise<SaleCreateApi> {
+  const response = await postSale(body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as SaleCreateApi;
+}
+
+/**
+ * Verifica contra la base las invariantes contables de una venta (pack simple o
+ * mixta): Σ componentes de cada línea = `sale_lines.total_cost`; Σ líneas =
+ * `sales.total_cost`; Σ `total_price` = `sales.total_amount`; y
+ * `gain = totalAmount − totalCost`. Los importes son a 2 decimales, por eso las
+ * sumas se comparan con `toBeCloseTo` (evita el ruido de coma flotante).
+ */
+async function expectSaleCoherent(sale: SaleApi): Promise<void> {
+  const storedSale = await saleRow(sale.id);
+
+  if (storedSale === null) {
+    throw new Error("La venta no quedó guardada en la base.");
+  }
+
+  const dbLines = await linesOfSale(sale.id);
+  expect(dbLines).toHaveLength(sale.lines.length);
+
+  let sumLineCost = 0;
+  let sumLinePrice = 0;
+
+  for (const line of dbLines) {
+    const components = await componentsOfLine(line.id);
+    const sumComponentCost = components.reduce(
+      (total, component) => total + component.total_cost,
+      0
+    );
+
+    // Σ componentes de la línea = total_cost de la línea.
+    expect(sumComponentCost).toBeCloseTo(line.total_cost, 9);
+    sumLineCost += line.total_cost;
+    sumLinePrice += line.total_price;
+  }
+
+  // Σ líneas = cabecera; Σ total_price = total_amount.
+  expect(sumLineCost).toBeCloseTo(storedSale.total_cost, 9);
+  expect(sumLinePrice).toBeCloseTo(storedSale.total_amount, 9);
+  // La respuesta del alta coincide con la base y la ganancia es la diferencia.
+  expect(storedSale.total_cost).toBeCloseTo(sale.totalCost, 9);
+  expect(storedSale.total_amount).toBeCloseTo(sale.totalAmount, 9);
+  expect(sale.gain).toBeCloseTo(sale.totalAmount - sale.totalCost, 9);
+}
+
+describe("API de ventas: packs — alta y precisión (etapa E6.4)", () => {
+  it("registra un pack simple de dos variedades y descuenta el stock exacto", async () => {
+    const recetaA = await insertRecipeWithLines("Pack Milanesa", 1, [], 5, 1);
+    const recetaB = await insertRecipeWithLines("Pack Puré", 1, [], 5, 1);
+    const prodA = await insertProductionDirect({
+      recipeId: recetaA,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+    const prodB = await insertProductionDirect({
+      recipeId: recetaB,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-02T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+
+    const created = await sellPack({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 9000,
+          description: "  Combo del día  ",
+          components: [
+            { recipeId: recetaA, quantity: 2 },
+            { recipeId: recetaB, quantity: 1 },
+          ],
+        },
+      ],
+    });
+
+    expect(created.message).toBe(SALE_SUCCESS_MESSAGE);
+    const sale = created.sale;
+    expect(Object.keys(sale).sort()).toEqual([...SALE_KEYS]);
+
+    // IDs reales: enteros > 0, coincidentes con la base, sin null.
+    expect(typeof sale.id).toBe("number");
+    expect(Number.isInteger(sale.id)).toBe(true);
+    expect(sale.id).toBeGreaterThan(0);
+    expect(sale.totalAmount).toBe(9000);
+    expect(sale.totalCost).toBe(4000);
+    expect(sale.gain).toBe(5000);
+    expect(sale.lines).toHaveLength(1);
+
+    const line = sale.lines[0];
+    expect(Object.keys(line).sort()).toEqual([...SALE_LINE_KEYS]);
+    expect(typeof line.id).toBe("number");
+    expect(Number.isInteger(line.id)).toBe(true);
+    expect(line.id).toBeGreaterThan(0);
+    expect(line.kind).toBe("pack");
+    expect(line.description).toBe("Combo del día");
+    expect(line.quantity).toBe(1);
+    expect(line.unitPrice).toBe(9000);
+    expect(line.totalPrice).toBe(9000);
+    expect(line.totalCost).toBe(4000);
+    expect(line.components).toHaveLength(2);
+
+    const [compA, compB] = line.components;
+    expect(Object.keys(compA).sort()).toEqual([...SALE_COMPONENT_KEYS]);
+    // Proporción por pack = consumido / packs. Con 1 pack: 2 y 1 porciones.
+    expect(compA.productionId).toBe(prodA);
+    expect(compA.recipeId).toBe(recetaA);
+    expect(compA.recipeName).toBe("Pack Milanesa");
+    expect(compA.quantity).toBe(2);
+    expect(compA.unitCost).toBe(1000);
+    expect(compA.totalCost).toBe(2000);
+
+    expect(compB.productionId).toBe(prodB);
+    expect(compB.recipeId).toBe(recetaB);
+    expect(compB.recipeName).toBe("Pack Puré");
+    expect(compB.quantity).toBe(1);
+    expect(compB.unitCost).toBe(2000);
+    expect(compB.totalCost).toBe(2000);
+
+    // Stock descontado exacto por variedad.
+    expect((await productionRow(prodA))?.remaining_portions).toBe(3);
+    expect((await productionRow(prodB))?.remaining_portions).toBe(4);
+
+    // Filas reales en las tres tablas, con los ids de la respuesta.
+    const storedSale = await saleRow(sale.id);
+    expect(storedSale?.total_amount).toBe(9000);
+    expect(storedSale?.total_cost).toBe(4000);
+
+    const dbLines = await linesOfSale(sale.id);
+    expect(dbLines.map((row) => row.id)).toEqual([line.id]);
+    expect(dbLines[0].kind).toBe("pack");
+    expect(dbLines[0].description).toBe("Combo del día");
+    expect(dbLines[0].total_cost).toBe(4000);
+
+    const dbComponents = await componentsOfLine(line.id);
+    expect(dbComponents.map((row) => row.production_id)).toEqual([prodA, prodB]);
+    expect(dbComponents.map((row) => row.quantity)).toEqual([2, 1]);
+    expect(dbComponents.map((row) => row.total_cost)).toEqual([2000, 2000]);
+  });
+
+  it("divide un pack entre producciones con costos distintos sin redondear la proporción", async () => {
+    const receta = await insertRecipeWithLines("Pack precisión", 1, [], 5, 1);
+    const p1 = await insertProductionDirect({
+      recipeId: receta,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 200,
+      costPerPortion: 100,
+    });
+    const p2 = await insertProductionDirect({
+      recipeId: receta,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-05T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2500,
+      costPerPortion: 250,
+    });
+
+    // 3 packs con A×1 por pack => demanda 3: consume 2 de P1 (FIFO) y 1 de P2.
+    const created = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 3,
+          unitPrice: 1000,
+          components: [{ recipeId: receta, quantity: 1 }],
+        },
+      ],
+    });
+
+    const line = created.sale.lines[0];
+    expect(line.kind).toBe("pack");
+    expect(line.quantity).toBe(3);
+    expect(line.unitPrice).toBe(1000);
+    expect(line.totalPrice).toBe(3000);
+    expect(line.components).toHaveLength(2);
+
+    const [c1, c2] = line.components;
+    // FIFO: primero la producción más vieja (P1), luego P2.
+    expect(c1.productionId).toBe(p1);
+    expect(c1.quantity).toBeCloseTo(2 / 3, 12);
+    expect(c1.quantity * line.quantity).toBeCloseTo(2, 9);
+    expect(c1.unitCost).toBe(100);
+    expect(c1.totalCost).toBe(200);
+
+    expect(c2.productionId).toBe(p2);
+    expect(c2.quantity).toBeCloseTo(1 / 3, 12);
+    expect(c2.quantity * line.quantity).toBeCloseTo(1, 9);
+    expect(c2.unitCost).toBe(250);
+    expect(c2.totalCost).toBe(250);
+
+    expect(line.totalCost).toBe(450);
+    expect(created.sale.totalAmount).toBe(3000);
+    expect(created.sale.totalCost).toBe(450);
+    expect(created.sale.gain).toBe(2550);
+
+    // Stock descontado exactamente 2 y 1.
+    expect((await productionRow(p1))?.remaining_portions).toBe(0);
+    expect((await productionRow(p2))?.remaining_portions).toBe(9);
+
+    // Σ componentes = línea = venta contra la base.
+    const dbComponents = await componentsOfLine(line.id);
+    expect(dbComponents.map((row) => row.production_id)).toEqual([p1, p2]);
+    expect(dbComponents[0].quantity).toBeCloseTo(2 / 3, 12);
+    expect(dbComponents[1].quantity).toBeCloseTo(1 / 3, 12);
+    expect(dbComponents.map((row) => row.total_cost)).toEqual([200, 250]);
+
+    const componentsSum = dbComponents.reduce(
+      (total, row) => total + row.total_cost,
+      0
+    );
+    expect(componentsSum).toBeCloseTo(line.totalCost, 9);
+
+    const dbLines = await linesOfSale(created.sale.id);
+    expect(dbLines[0].total_cost).toBeCloseTo(componentsSum, 9);
+    expect((await saleRow(created.sale.id))?.total_cost).toBeCloseTo(
+      dbLines[0].total_cost,
+      9
+    );
+  });
+
+  it("registra una venta mixta (vianda + pack) con ids de línea reales y distintos", async () => {
+    const recetaX = await insertRecipeWithLines("Mixta X", 1, [], 5, 1);
+    const recetaY = await insertRecipeWithLines("Mixta Y", 1, [], 5, 1);
+    const recetaZ = await insertRecipeWithLines("Mixta Z", 1, [], 5, 1);
+    const prodX = await insertProductionDirect({
+      recipeId: recetaX,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+    const prodY = await insertProductionDirect({
+      recipeId: recetaY,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 7500,
+      costPerPortion: 1500,
+    });
+    const prodZ = await insertProductionDirect({
+      recipeId: recetaZ,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 500,
+    });
+
+    const created = await sellPack({
+      lines: [
+        { kind: "vianda", recipeId: recetaX, quantity: 2, unitPrice: 4000 },
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 6000,
+          components: [
+            { recipeId: recetaY, quantity: 1 },
+            { recipeId: recetaZ, quantity: 2 },
+          ],
+        },
+      ],
+    });
+
+    const sale = created.sale;
+    expect(sale.lines).toHaveLength(2);
+    const [viandaLine, packLine] = sale.lines;
+    expect(viandaLine.kind).toBe("vianda");
+    expect(packLine.kind).toBe("pack");
+
+    // IDs reales y distintos entre líneas.
+    expect(Number.isInteger(viandaLine.id)).toBe(true);
+    expect(Number.isInteger(packLine.id)).toBe(true);
+    expect(viandaLine.id).toBeGreaterThan(0);
+    expect(packLine.id).toBeGreaterThan(0);
+    expect(viandaLine.id).not.toBe(packLine.id);
+
+    // Línea vianda.
+    expect(viandaLine.quantity).toBe(2);
+    expect(viandaLine.totalPrice).toBe(8000);
+    expect(viandaLine.totalCost).toBe(2000);
+    expect(viandaLine.components).toHaveLength(1);
+    expect(viandaLine.components[0].productionId).toBe(prodX);
+
+    // Línea pack: cantidad por pack = consumido / packs.
+    expect(packLine.quantity).toBe(2);
+    expect(packLine.totalPrice).toBe(12000);
+    expect(packLine.components).toHaveLength(2);
+    const [compY, compZ] = packLine.components;
+    expect(compY.productionId).toBe(prodY);
+    expect(compY.quantity).toBe(1); // 2 consumidas / 2 packs
+    expect(compY.totalCost).toBe(3000);
+    expect(compZ.productionId).toBe(prodZ);
+    expect(compZ.quantity).toBe(2); // 4 consumidas / 2 packs
+    expect(compZ.totalCost).toBe(2000);
+    expect(packLine.totalCost).toBe(5000);
+
+    expect(sale.totalAmount).toBe(20000);
+    expect(sale.totalCost).toBe(7000);
+    expect(sale.gain).toBe(13000);
+
+    // Descuentos exactos por variedad (la vianda y el pack no se cruzan).
+    expect((await productionRow(prodX))?.remaining_portions).toBe(3);
+    expect((await productionRow(prodY))?.remaining_portions).toBe(3);
+    expect((await productionRow(prodZ))?.remaining_portions).toBe(6);
+
+    const dbLines = await linesOfSale(sale.id);
+    expect(dbLines.map((row) => row.id)).toEqual([viandaLine.id, packLine.id]);
+    expect(dbLines.map((row) => row.kind)).toEqual(["vianda", "pack"]);
+  });
+
+  it("agrupa la misma variedad repetida dentro del pack como si viniera sumada", async () => {
+    const receta = await insertRecipeWithLines("Pack agrupado", 1, [], 5, 1);
+    const prod = await insertProductionDirect({
+      recipeId: receta,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    // A×1 + A×2 por pack = A×3 por pack; 2 packs => 6 porciones (sin error).
+    const created = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 5000,
+          components: [
+            { recipeId: receta, quantity: 1 },
+            { recipeId: receta, quantity: 2 },
+          ],
+        },
+      ],
+    });
+
+    const line = created.sale.lines[0];
+    expect(line.kind).toBe("pack");
+    // Un único componente por producción aunque la variedad viniera repetida.
+    expect(line.components).toHaveLength(1);
+    const component = line.components[0];
+    expect(component.productionId).toBe(prod);
+    expect(component.quantity).toBe(3); // 6 consumidas / 2 packs
+    expect(component.unitCost).toBe(1000);
+    expect(component.totalCost).toBe(6000);
+    expect(line.totalCost).toBe(6000);
+    expect(created.sale.totalAmount).toBe(10000);
+    expect((await productionRow(prod))?.remaining_portions).toBe(4);
+
+    // La base refleja el mismo componente agrupado.
+    const dbComponents = await componentsOfLine(line.id);
+    expect(dbComponents).toHaveLength(1);
+    expect(dbComponents[0].quantity).toBe(3);
+    expect(dbComponents[0].total_cost).toBe(6000);
+  });
+});
+
+describe("API de ventas: packs — rechazos y rollback (etapa E6.4)", () => {
+  it("rechaza la variedad repetida entre líneas (vianda+pack y pack+pack) sin escribir", async () => {
+    const receta = await insertRecipeWithLines("Pack duplicado", 1, [], 5, 1);
+    const prod = await insertProductionDirect({
+      recipeId: receta,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    // (a) vianda X + pack que contiene X.
+    await expectSaleError(
+      {
+        lines: [
+          { kind: "vianda", recipeId: receta, quantity: 1, unitPrice: 1000 },
+          {
+            kind: "pack",
+            quantity: 1,
+            unitPrice: 5000,
+            components: [{ recipeId: receta, quantity: 1 }],
+          },
+        ],
+      },
+      400,
+      DUPLICATE_VARIETY_ERROR
+    );
+
+    // (b) dos packs que comparten una variedad.
+    await expectSaleError(
+      {
+        lines: [
+          {
+            kind: "pack",
+            quantity: 1,
+            unitPrice: 5000,
+            components: [{ recipeId: receta, quantity: 1 }],
+          },
+          {
+            kind: "pack",
+            quantity: 1,
+            unitPrice: 5000,
+            components: [{ recipeId: receta, quantity: 1 }],
+          },
+        ],
+      },
+      400,
+      DUPLICATE_VARIETY_ERROR
+    );
+
+    // Cero filas en las tres tablas y stock intacto.
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+    expect((await productionRow(prod))?.remaining_portions).toBe(10);
+  });
+
+  it("responde 409 con la demanda agregada del pack y no escribe nada", async () => {
+    const receta = await insertRecipeWithLines("Pack sin stock", 1, [], 5, 1);
+    const prod = await insertProductionDirect({
+      recipeId: receta,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    // 2 packs × A×3 por pack = 6 porciones pedidas sobre 5 disponibles.
+    const response = await postSale({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 5000,
+          components: [{ recipeId: receta, quantity: 3 }],
+        },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: receta,
+          recipeName: "Pack sin stock",
+          requested: 6,
+          available: 5,
+          missing: 1,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+    expect((await productionRow(prod))?.remaining_portions).toBe(5);
+  });
+
+  it("informa solo la variedad que no alcanza en un pack de dos variedades", async () => {
+    const recetaA = await insertRecipeWithLines("Pack A alcanza", 1, [], 5, 1);
+    const recetaB = await insertRecipeWithLines("Pack B no alcanza", 1, [], 5, 1);
+    const prodA = await insertProductionDirect({
+      recipeId: recetaA,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+    const prodB = await insertProductionDirect({
+      recipeId: recetaB,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 5000,
+          components: [
+            { recipeId: recetaA, quantity: 1 },
+            { recipeId: recetaB, quantity: 3 },
+          ],
+        },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: recetaB,
+          recipeName: "Pack B no alcanza",
+          requested: 3,
+          available: 2,
+          missing: 1,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect((await productionRow(prodA))?.remaining_portions).toBe(10);
+    expect((await productionRow(prodB))?.remaining_portions).toBe(2);
+  });
+
+  it("no escribe nada cuando en una venta mixta el pack es el que excede", async () => {
+    const recetaX = await insertRecipeWithLines("Mixto X", 1, [], 5, 1);
+    const recetaY = await insertRecipeWithLines("Mixto Y", 1, [], 5, 1);
+    const prodX = await insertProductionDirect({
+      recipeId: recetaX,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+    const prodY = await insertProductionDirect({
+      recipeId: recetaY,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const response = await postSale({
+      lines: [
+        { kind: "vianda", recipeId: recetaX, quantity: 2, unitPrice: 3000 },
+        {
+          kind: "pack",
+          quantity: 3,
+          unitPrice: 5000,
+          components: [{ recipeId: recetaY, quantity: 1 }],
+        },
+      ],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: recetaY,
+          recipeName: "Mixto Y",
+          requested: 3,
+          available: 1,
+          missing: 2,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+    expect((await productionRow(prodX))?.remaining_portions).toBe(10);
+    expect((await productionRow(prodY))?.remaining_portions).toBe(1);
+  });
+});
+
+describe("API de ventas: packs — validaciones de forma (etapa E6.4)", () => {
+  it("rechaza packs malformados y respeta los bordes de description", async () => {
+    const receta = await insertRecipeWithLines("Pack validaciones", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: receta,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    const pack = (overrides: Record<string, unknown> = {}) => ({
+      kind: "pack",
+      quantity: 1,
+      unitPrice: 5000,
+      components: [{ recipeId: receta, quantity: 1 }],
+      ...overrides,
+    });
+
+    // `components` ausente / vacío / no-array.
+    await expectSaleError(
+      { lines: [{ kind: "pack", quantity: 1, unitPrice: 5000 }] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ components: [] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    for (const components of ["x", null, {}, 42]) {
+      await expectSaleError(
+        { lines: [pack({ components })] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    // Componente malformado: no-objeto, sin recipeId, sin quantity o quantity inválida.
+    await expectSaleError(
+      { lines: [pack({ components: [42] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ components: [null] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ components: [{}] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ components: [{ quantity: 1 }] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ components: [{ recipeId: receta }] })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    for (const quantity of [0, -1, 1.5, "2"]) {
+      await expectSaleError(
+        { lines: [pack({ components: [{ recipeId: receta, quantity }] })] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    // Cantidad de packs inválida.
+    for (const quantity of [0, -1, 1.5, "2"]) {
+      await expectSaleError(
+        { lines: [pack({ quantity })] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    // Precio del pack inválido (el negativo usa el mensaje genérico, no el de vianda).
+    await expectSaleError(
+      { lines: [pack({ unitPrice: -1 })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    for (const unitPrice of ["1000", null, Number.NaN]) {
+      await expectSaleError(
+        { lines: [pack({ unitPrice })] },
+        400,
+        INVALID_SALE_LINE_ERROR
+      );
+    }
+
+    // description no-string y demasiado larga.
+    await expectSaleError(
+      { lines: [pack({ description: 42 })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+    await expectSaleError(
+      { lines: [pack({ description: "d".repeat(201) })] },
+      400,
+      INVALID_SALE_LINE_ERROR
+    );
+
+    // Ningún rechazo escribió nada.
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+
+    // Borde válido: exactamente 200 caracteres (con espacios que se recortan).
+    const boundary = await sellPack({
+      lines: [pack({ description: "  " + "d".repeat(200) + "  " })],
+    });
+    expect(boundary.sale.lines[0].description).toBe("d".repeat(200));
+    expect(boundary.sale.lines[0].description).toHaveLength(200);
+
+    // description solo espacios => se guarda null.
+    const blank = await sellPack({
+      lines: [pack({ description: "   " })],
+    });
+    expect(blank.sale.lines[0].description).toBeNull();
+    const blankDb = await linesOfSale(blank.sale.id);
+    expect(blankDb[0].description).toBeNull();
+  });
+});
+
+describe("API de ventas: packs — contabilidad, borde e historial (etapa E6.4)", () => {
+  it("mantiene la coherencia contable contra la base y congela el snapshot del pack", async () => {
+    const recetaA = await insertRecipeWithLines("Coherencia A", 1, [], 5, 1);
+    const recetaB = await insertRecipeWithLines("Coherencia B", 1, [], 5, 1);
+    const prodB = await insertProductionDirect({
+      recipeId: recetaB,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-02T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+    await insertProductionDirect({
+      recipeId: recetaA,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    // Pack simple: Σ componentes = línea = venta.
+    const simple = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 9000,
+          components: [
+            { recipeId: recetaA, quantity: 2 },
+            { recipeId: recetaB, quantity: 1 },
+          ],
+        },
+      ],
+    });
+    await expectSaleCoherent(simple.sale);
+
+    // Venta mixta: Σ de todas las líneas = cabecera.
+    const mixta = await sellPack({
+      lines: [
+        { kind: "vianda", recipeId: recetaA, quantity: 1, unitPrice: 4000 },
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 6000,
+          components: [{ recipeId: recetaB, quantity: 1 }],
+        },
+      ],
+    });
+    await expectSaleCoherent(mixta.sale);
+
+    // Snapshot: una producción posterior mucho más cara no altera la venta.
+    const cara = await insertProductionDirect({
+      recipeId: recetaB,
+      portions: 20,
+      remainingPortions: 20,
+      producedAt: "2026-12-05T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 200000,
+      costPerPortion: 10000,
+    });
+
+    const detail = await readSaleDetail(simple.sale.id);
+    expect(detail.totalCost).toBe(simple.sale.totalCost);
+    const componentB = detail.lines[0].components.find(
+      (component) => component.recipeId === recetaB
+    );
+    expect(componentB?.productionId).toBe(prodB);
+    expect(componentB?.unitCost).toBe(2000);
+    // La producción cara no fue consumida por la venta previa.
+    expect((await productionRow(cara))?.remaining_portions).toBe(20);
+  });
+
+  it("acepta un pack con precio 0 y vende una variedad de receta inactiva", async () => {
+    const recetaPrecio = await insertRecipeWithLines("Pack cortesía", 1, [], 5, 1);
+    const prodPrecio = await insertProductionDirect({
+      recipeId: recetaPrecio,
+      portions: 4,
+      remainingPortions: 4,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 4000,
+      costPerPortion: 1000,
+    });
+
+    const gratis = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 0,
+          description: "Cortesía",
+          components: [{ recipeId: recetaPrecio, quantity: 1 }],
+        },
+      ],
+    });
+    expect(gratis.sale.totalAmount).toBe(0);
+    expect(gratis.sale.totalCost).toBe(2000);
+    expect(gratis.sale.gain).toBe(-2000);
+    expect((await productionRow(prodPrecio))?.remaining_portions).toBe(2);
+
+    // Receta inactiva (active = 0) con stock vigente: no se bloquea la venta.
+    const recetaInactiva = await insertRecipeWithLines(
+      "Pack receta inactiva",
+      1,
+      [],
+      5,
+      0
+    );
+    const prodInactiva = await insertProductionDirect({
+      recipeId: recetaInactiva,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1200,
+    });
+
+    const inactiva = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 3000,
+          components: [{ recipeId: recetaInactiva, quantity: 1 }],
+        },
+      ],
+    });
+    const componente = inactiva.sale.lines[0].components[0];
+    expect(componente.recipeId).toBe(recetaInactiva);
+    expect(componente.recipeName).toBe("Pack receta inactiva");
+    expect(componente.unitCost).toBe(1200);
+    expect((await productionRow(prodInactiva))?.remaining_portions).toBe(4);
+  });
+
+  it("nunca consume una producción vencida dentro de un pack", async () => {
+    const receta = await insertRecipeWithLines("Pack vencida", 1, [], 5, 1);
+    const vencida = await insertProductionDirect({
+      recipeId: receta,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-10-01T12:00:00.000Z",
+      expirationDate: "2020-01-01",
+      totalCost: 10000,
+      costPerPortion: 2000,
+    });
+
+    // Solo hay stock vencido: el pack se rechaza y no se escribe nada.
+    const response = await postSale({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 5000,
+          components: [{ recipeId: receta, quantity: 1 }],
+        },
+      ],
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: receta,
+          recipeName: "Pack vencida",
+          requested: 1,
+          available: 0,
+          missing: 1,
+        },
+      ],
+    });
+    expect(await countInTable("sales")).toBe(0);
+    expect((await productionRow(vencida))?.remaining_portions).toBe(5);
+
+    // Con una producción vigente, el pack consume esa y deja la vencida intacta.
+    const vigente = await insertProductionDirect({
+      recipeId: receta,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+    const ok = await sellPack({
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 5000,
+          components: [{ recipeId: receta, quantity: 1 }],
+        },
+      ],
+    });
+    expect(ok.sale.lines[0].components[0].productionId).toBe(vigente);
+    expect((await productionRow(vigente))?.remaining_portions).toBe(0);
+    expect((await productionRow(vencida))?.remaining_portions).toBe(5);
+  });
+
+  it("expone el pack en el historial y el detalle e interactúa con los filtros de fecha", async () => {
+    const recetaA = await insertRecipeWithLines("Historial A", 1, [], 5, 1);
+    const recetaB = await insertRecipeWithLines("Historial B", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: recetaA,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+    await insertProductionDirect({
+      recipeId: recetaB,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 20000,
+      costPerPortion: 2000,
+    });
+
+    const pack = await sellPack({
+      soldAt: "2026-12-01T12:00:00.000Z",
+      customerName: "Cliente pack",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 8000,
+          description: "Pack fecha 1",
+          components: [
+            { recipeId: recetaA, quantity: 2 },
+            { recipeId: recetaB, quantity: 1 },
+          ],
+        },
+      ],
+    });
+
+    const mixta = await sellPack({
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: recetaA, quantity: 1, unitPrice: 3000 },
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 6000,
+          components: [{ recipeId: recetaB, quantity: 1 }],
+        },
+      ],
+    });
+
+    const history = await listSalesApi();
+    expect(history.map((row) => row.id)).toEqual([mixta.sale.id, pack.sale.id]);
+    for (const row of history) {
+      expect(Object.keys(row).sort()).toEqual([...SALE_LIST_KEYS]);
+    }
+    const packHistory = history.find((row) => row.id === pack.sale.id);
+    expect(packHistory?.linesCount).toBe(1);
+    const mixtaHistory = history.find((row) => row.id === mixta.sale.id);
+    expect(mixtaHistory?.linesCount).toBe(2);
+
+    // El detalle del pack coincide con la respuesta del alta (description y
+    // componentes expresados por pack).
+    const detail = await readSaleDetail(pack.sale.id);
+    expect(detail).toEqual(pack.sale);
+    expect(detail.lines[0].kind).toBe("pack");
+    expect(detail.lines[0].description).toBe("Pack fecha 1");
+    expect(detail.lines[0].components.map((component) => component.quantity)).toEqual(
+      [2, 1]
+    );
+
+    // Filtros por día argentino, con ventas de pack.
+    const day1 = await listSalesApi("?from=2026-12-01&to=2026-12-01");
+    expect(day1.map((row) => row.id)).toEqual([pack.sale.id]);
+    const day2 = await listSalesApi("?from=2026-12-02&to=2026-12-02");
+    expect(day2.map((row) => row.id)).toEqual([mixta.sale.id]);
+    const both = await listSalesApi("?from=2026-12-01&to=2026-12-02");
+    expect(both.map((row) => row.id)).toEqual([mixta.sale.id, pack.sale.id]);
+  });
+});
+
+describe("API de ventas: packs — concurrencia (etapa E6.4)", () => {
+  it("dos ventas simultáneas (una con pack) por la última porción dejan a lo sumo un 201", async () => {
+    const receta = await insertRecipeWithLines("Pack concurrente", 1, [], 5, 1);
+    const prod = await insertProductionDirect({
+      recipeId: receta,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const viandaBody = {
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId: receta, quantity: 1, unitPrice: 3000 }],
+    };
+    const packBody = {
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 5000,
+          components: [{ recipeId: receta, quantity: 1 }],
+        },
+      ],
+    };
+
+    // Miniflare puede serializar las escrituras de D1 y no reproducir la carrera
+    // real: no se exige un ganador concreto, solo las invariantes.
+    const responses = await Promise.all([
+      postSale(viandaBody),
+      postSale(packBody),
+    ]);
+
+    let accepted = 0;
+
+    for (const response of responses) {
+      if (response.status === 201) {
+        accepted += 1;
+        continue;
+      }
+
+      expect(response.status).toBe(409);
+      const payload = (await response.json()) as { error: string };
+      expect([
+        INSUFFICIENT_VIANDAS_ERROR,
+        SALE_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    expect(accepted).toBeLessThanOrEqual(1);
+
+    const remaining = (await productionRow(prod))?.remaining_portions ?? -1;
+    expect(remaining).toBeGreaterThanOrEqual(0);
+    expect(remaining).toBe(1 - accepted);
+    expect(await countInTable("sales")).toBe(accepted);
+  });
+
+  it("una venta con pack y un descarte simultáneos de la misma producción no dejan stock negativo", async () => {
+    const receta = await insertRecipeWithLines("Pack vs descarte", 1, [], 5, 1);
+    const prod = await insertProductionDirect({
+      recipeId: receta,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 1000,
+    });
+
+    const packBody = {
+      soldAt: "2026-12-02T12:00:00.000Z",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 5000,
+          components: [{ recipeId: receta, quantity: 1 }],
+        },
+      ],
+    };
+    const discardBody = {
+      itemType: "vianda",
+      productionId: prod,
+      quantity: 1,
+      reason: "Roto",
+    };
+
+    // Igual que en E6.1: si Miniflare serializa, no hay ganador garantizado.
+    const [saleResponse, discardResponse] = await Promise.all([
+      postSale(packBody),
+      postDiscard(discardBody),
+    ]);
+
+    let acceptedSale = 0;
+    if (saleResponse.status === 201) {
+      acceptedSale = 1;
+    } else {
+      expect(saleResponse.status).toBe(409);
+      const payload = (await saleResponse.json()) as { error: string };
+      expect([
+        INSUFFICIENT_VIANDAS_ERROR,
+        SALE_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    let acceptedDiscard = 0;
+    if (discardResponse.status === 201) {
+      acceptedDiscard = 1;
+    } else {
+      expect(discardResponse.status).toBe(409);
+      const payload = (await discardResponse.json()) as { error: string };
+      expect([
+        INSUFFICIENT_DISCARD_STOCK_ERROR,
+        DISCARD_STOCK_CHANGED_ERROR,
+      ]).toContain(payload.error);
+    }
+
+    const remaining = (await productionRow(prod))?.remaining_portions ?? -1;
+    expect(remaining).toBeGreaterThanOrEqual(0);
+    expect(remaining).toBe(1 - acceptedSale - acceptedDiscard);
+    expect(await countInTable("sales")).toBe(acceptedSale);
+    expect(await countInTable("discards")).toBe(acceptedDiscard);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// DASHBOARD (E7.2): pruebas del backend de E7.1 (`GET /api/dashboard`).
+//
+// Contrato probado (leído de `src/server/dashboard.ts`):
+// - Período `from`/`to` inclusivo por día argentino. Si falta cualquiera de los
+//   dos, ambos toman el defecto "mes actual" (`from` = día 01, `to` = hoy).
+// - `from`/`to` inválidos o `from > to` → 400; más de 366 días inclusivos
+//   (`daysBetween > 365`) → 400; método distinto de GET → 405.
+// - Históricos por snapshot (`sales`, `productions`, `discards`,
+//   `ingredient_lots`) y estado actual (`stock`, `alerts`, `counts`).
+// ---------------------------------------------------------------------------
+
+const DASHBOARD_METHOD_NOT_ALLOWED_ERROR = "Método no permitido.";
+const DASHBOARD_INVALID_FILTER_DATE_ERROR =
+  "La fecha del filtro no es válida. Usá el formato AAAA-MM-DD.";
+const DASHBOARD_INVALID_DATE_RANGE_ERROR =
+  "La fecha desde no puede ser posterior a la fecha hasta.";
+const DASHBOARD_RANGE_TOO_LONG_ERROR =
+  "El rango no puede superar los 366 días.";
+
+/** Claves de la respuesta, en orden alfabético, para fijar el contrato. */
+const DASHBOARD_KEYS = [
+  "afterDiscards",
+  "alerts",
+  "counts",
+  "dailySeries",
+  "discards",
+  "period",
+  "production",
+  "purchases",
+  "sales",
+  "stock",
+  "topVarieties",
+  "varietyCosts",
+] as const;
+
+const DASHBOARD_SALES_KEYS = [
+  "count",
+  "grossProfit",
+  "marginPct",
+  "totalAmount",
+  "totalCost",
+  "unitsSold",
+] as const;
+
+const DASHBOARD_PRODUCTION_KEYS = ["count", "portions", "totalCost"] as const;
+
+const DASHBOARD_DISCARD_KEYS = [
+  "count",
+  "discardedViandas",
+  "ingredientLoss",
+  "totalLoss",
+  "viandaLoss",
+] as const;
+
+const DASHBOARD_STOCK_KEYS = [
+  "inventoryValue",
+  "varietiesWithStock",
+  "viandasAvailable",
+  "viandasValue",
+] as const;
+
+const DASHBOARD_ALERTS_KEYS = [
+  "expiredViandasWithStock",
+  "expiringIngredients",
+  "expiringViandas",
+  "lowStock",
+] as const;
+
+const DASHBOARD_COUNTS_KEYS = [
+  "ingredients",
+  "lowStockCount",
+  "recipes",
+] as const;
+
+type DashboardDailyEntry = {
+  date: string;
+  totalAmount: number;
+  totalCost: number;
+  gain: number;
+  salesCount: number;
+};
+
+type DashboardLowStockItem = {
+  ingredientId: number;
+  name: string;
+  availableStock: number;
+  minStock: number;
+  unit: string;
+};
+
+type DashboardExpiringIngredientItem = {
+  ingredientId: number;
+  name: string;
+  lotId: number;
+  remainingQuantity: number;
+  unit: string;
+  expirationDate: string;
+};
+
+type DashboardViandaAlertItem = {
+  productionId: number;
+  recipeId: number;
+  recipeName: string;
+  remainingPortions: number;
+  expirationDate: string;
+};
+
+type DashboardApi = {
+  period: { from: string; to: string };
+  sales: {
+    count: number;
+    totalAmount: number;
+    totalCost: number;
+    grossProfit: number;
+    marginPct: number | null;
+    unitsSold: number;
+  };
+  production: { count: number; portions: number; totalCost: number };
+  discards: {
+    count: number;
+    totalLoss: number;
+    viandaLoss: number;
+    ingredientLoss: number;
+    discardedViandas: number;
+  };
+  purchases: { totalCost: number };
+  afterDiscards: number;
+  stock: {
+    viandasAvailable: number;
+    viandasValue: number;
+    varietiesWithStock: number;
+    inventoryValue: number;
+  };
+  alerts: {
+    lowStock: DashboardLowStockItem[];
+    expiringIngredients: DashboardExpiringIngredientItem[];
+    expiringViandas: DashboardViandaAlertItem[];
+    expiredViandasWithStock: DashboardViandaAlertItem[];
+  };
+  topVarieties: Array<{
+    recipeId: number;
+    recipeName: string;
+    unitsSold: number;
+  }>;
+  varietyCosts: Array<{
+    recipeId: number;
+    recipeName: string;
+    unitsSold: number;
+    totalCost: number;
+  }>;
+  dailySeries: DashboardDailyEntry[];
+  counts: { ingredients: number; recipes: number; lowStockCount: number };
+};
+
+async function dashboardResponse(query = ""): Promise<Response> {
+  return api(`/api/dashboard${query}`);
+}
+
+/** Dashboard por API que debe responder 200; devuelve el cuerpo ya tipado. */
+async function getDashboard(query = ""): Promise<DashboardApi> {
+  const response = await dashboardResponse(query);
+
+  expect(response.status).toBe(200);
+
+  return (await response.json()) as DashboardApi;
+}
+
+/** Dashboard que debe fallar con un estado y un mensaje exactos. */
+async function expectDashboardError(
+  query: string,
+  status: number,
+  error: string
+): Promise<void> {
+  const response = await dashboardResponse(query);
+
+  expect(response.status).toBe(status);
+  // `toEqual` sobre el cuerpo completo también detecta detalles/SQL filtrados.
+  expect(await response.json()).toEqual({ error });
+}
+
+/**
+ * Días inclusivos de un rango (`YYYY-MM-DD`), calculado con `Date.parse` para no
+ * depender del módulo compartido: la prueba contrasta el largo de la serie.
+ */
+function dashboardRangeDays(from: string, to: string): number {
+  const start = Date.parse(`${from}T00:00:00.000Z`);
+  const end = Date.parse(`${to}T00:00:00.000Z`);
+
+  return Math.round((end - start) / 86_400_000) + 1;
+}
+
+/** Primer día del mes argentino de `today` (`YYYY-MM-DD`). */
+function monthStartOf(today: string): string {
+  return `${today.slice(0, 7)}-01`;
+}
+
+/** Mes anterior completo, a partir de la fecha argentina de hoy. */
+function previousMonthRange(today: string): { start: string; end: string } {
+  const end = addDaysToDate(monthStartOf(today), -1);
+
+  return { start: `${end.slice(0, 7)}-01`, end };
+}
+
+describe("API de dashboard: contrato de la respuesta (etapa E7.2)", () => {
+  it("devuelve los bloques fijados con los históricos del período y el estado actual", async () => {
+    const today = todayInArgentina();
+    const from = monthStartOf(today);
+
+    const recipeId = await insertRecipeWithLines("Contrato", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: `${today}T10:00:00.000Z`,
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    const created = await sellVianda({
+      soldAt: `${today}T12:00:00.000Z`,
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 3000 }],
+    });
+    expect(created.sale.totalAmount).toBe(6000);
+
+    // Descarte dentro del mismo período: 1 vianda a costo snapshot 1000.
+    const productionId = created.sale.lines[0].components[0].productionId;
+    await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Roto",
+      discardedAt: `${today}T13:00:00.000Z`,
+    });
+
+    await createIngredient({
+      name: "Harina contrato",
+      quantity: 2,
+      totalCost: 3000,
+      purchaseDate: today,
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    const dashboard = await getDashboard(`?from=${from}&to=${today}`);
+
+    // Claves exactas (en orden alfabético) de la respuesta y de cada bloque.
+    expect(Object.keys(dashboard).sort()).toEqual([...DASHBOARD_KEYS]);
+    expect(Object.keys(dashboard.sales).sort()).toEqual([
+      ...DASHBOARD_SALES_KEYS,
+    ]);
+    expect(Object.keys(dashboard.production).sort()).toEqual([
+      ...DASHBOARD_PRODUCTION_KEYS,
+    ]);
+    expect(Object.keys(dashboard.discards).sort()).toEqual([
+      ...DASHBOARD_DISCARD_KEYS,
+    ]);
+    expect(Object.keys(dashboard.purchases).sort()).toEqual(["totalCost"]);
+    expect(Object.keys(dashboard.stock).sort()).toEqual([...DASHBOARD_STOCK_KEYS]);
+    expect(Object.keys(dashboard.alerts).sort()).toEqual([
+      ...DASHBOARD_ALERTS_KEYS,
+    ]);
+    expect(Object.keys(dashboard.counts).sort()).toEqual([
+      ...DASHBOARD_COUNTS_KEYS,
+    ]);
+
+    expect(dashboard.period).toEqual({ from, to: today });
+    expect(dashboard.sales).toEqual({
+      count: 1,
+      totalAmount: 6000,
+      totalCost: 2000,
+      grossProfit: 4000,
+      marginPct: 66.67,
+      unitsSold: 2,
+    });
+    expect(dashboard.production).toEqual({
+      count: 1,
+      portions: 5,
+      totalCost: 5000,
+    });
+    expect(dashboard.discards).toEqual({
+      count: 1,
+      totalLoss: 1000,
+      viandaLoss: 1000,
+      ingredientLoss: 0,
+      discardedViandas: 1,
+    });
+    expect(dashboard.purchases).toEqual({ totalCost: 3000 });
+    expect(dashboard.afterDiscards).toBe(3000);
+    expect(dashboard.stock).toEqual({
+      viandasAvailable: 2,
+      viandasValue: 2000,
+      varietiesWithStock: 1,
+      inventoryValue: 3000,
+    });
+    expect(dashboard.alerts).toEqual({
+      lowStock: [],
+      expiringIngredients: [],
+      expiringViandas: [],
+      expiredViandasWithStock: [],
+    });
+    expect(dashboard.topVarieties).toEqual([
+      { recipeId, recipeName: "Contrato", unitsSold: 2 },
+    ]);
+    expect(dashboard.varietyCosts).toEqual([
+      { recipeId, recipeName: "Contrato", unitsSold: 2, totalCost: 2000 },
+    ]);
+    expect(dashboard.counts).toEqual({
+      ingredients: 1,
+      recipes: 1,
+      lowStockCount: 0,
+    });
+
+    // Serie diaria: una entrada por día del rango; solo hoy acumula la venta.
+    expect(dashboard.dailySeries).toHaveLength(dashboardRangeDays(from, today));
+    expect(dashboard.dailySeries[0].date).toBe(from);
+    expect(dashboard.dailySeries[dashboard.dailySeries.length - 1]).toEqual({
+      date: today,
+      totalAmount: 6000,
+      totalCost: 2000,
+      gain: 4000,
+      salesCount: 1,
+    });
+    if (dashboard.dailySeries.length > 2) {
+      expect(dashboard.dailySeries[1]).toEqual({
+        date: addDaysToDate(from, 1),
+        totalAmount: 0,
+        totalCost: 0,
+        gain: 0,
+        salesCount: 0,
+      });
+    }
+  });
+});
+
+describe("API de dashboard: período sin movimientos (etapa E7.2)", () => {
+  it("devuelve históricos en cero, margen nulo y la serie diaria completa en cero", async () => {
+    const dashboard = await getDashboard("?from=2020-01-01&to=2020-01-03");
+
+    expect(dashboard.period).toEqual({ from: "2020-01-01", to: "2020-01-03" });
+    expect(dashboard.sales).toEqual({
+      count: 0,
+      totalAmount: 0,
+      totalCost: 0,
+      grossProfit: 0,
+      marginPct: null,
+      unitsSold: 0,
+    });
+    expect(dashboard.production).toEqual({
+      count: 0,
+      portions: 0,
+      totalCost: 0,
+    });
+    expect(dashboard.discards).toEqual({
+      count: 0,
+      totalLoss: 0,
+      viandaLoss: 0,
+      ingredientLoss: 0,
+      discardedViandas: 0,
+    });
+    expect(dashboard.purchases).toEqual({ totalCost: 0 });
+    expect(dashboard.afterDiscards).toBe(0);
+    expect(dashboard.topVarieties).toEqual([]);
+    expect(dashboard.varietyCosts).toEqual([]);
+    expect(dashboard.dailySeries).toEqual([
+      { date: "2020-01-01", totalAmount: 0, totalCost: 0, gain: 0, salesCount: 0 },
+      { date: "2020-01-02", totalAmount: 0, totalCost: 0, gain: 0, salesCount: 0 },
+      { date: "2020-01-03", totalAmount: 0, totalCost: 0, gain: 0, salesCount: 0 },
+    ]);
+
+    // Sin datos, el estado actual también arranca en cero.
+    expect(dashboard.stock).toEqual({
+      viandasAvailable: 0,
+      viandasValue: 0,
+      varietiesWithStock: 0,
+      inventoryValue: 0,
+    });
+    expect(dashboard.counts).toEqual({
+      ingredients: 0,
+      recipes: 0,
+      lowStockCount: 0,
+    });
+  });
+});
+
+describe("API de dashboard: período por defecto (etapa E7.2)", () => {
+  it("sin parámetros, con from solo o con to solo toma el mes actual argentino completo", async () => {
+    const today = todayInArgentina();
+    const monthStart = monthStartOf(today);
+    const previous = previousMonthRange(today);
+
+    // Movimiento del mes actual.
+    const currentRecipe = await insertRecipeWithLines("Actual", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: currentRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: `${today}T12:00:00.000Z`,
+      expirationDate: "2099-12-31",
+      totalCost: 2500,
+      costPerPortion: 500,
+    });
+    await sellVianda({
+      soldAt: `${today}T12:00:00.000Z`,
+      lines: [
+        { kind: "vianda", recipeId: currentRecipe, quantity: 1, unitPrice: 1000 },
+      ],
+    });
+    await createIngredient({
+      name: "Compra actual",
+      quantity: 2,
+      totalCost: 2000,
+      purchaseDate: today,
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    // Movimiento del mes anterior (no debe entrar con el defecto).
+    const previousRecipe = await insertRecipeWithLines("Anterior", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: previousRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: `${previous.end}T12:00:00.000Z`,
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+    await sellVianda({
+      soldAt: `${previous.end}T12:00:00.000Z`,
+      lines: [
+        {
+          kind: "vianda",
+          recipeId: previousRecipe,
+          quantity: 1,
+          unitPrice: 4000,
+        },
+      ],
+    });
+    await createIngredient({
+      name: "Compra anterior",
+      quantity: 4,
+      totalCost: 4000,
+      purchaseDate: previous.start,
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    // Un solo extremo presente: rige el defecto completo (ambos = mes actual).
+    for (const query of ["", `?from=${today}`, `?to=${today}`]) {
+      const dashboard = await getDashboard(query);
+
+      expect(dashboard.period).toEqual({ from: monthStart, to: today });
+      expect(dashboard.sales.count).toBe(1);
+      expect(dashboard.sales.totalAmount).toBe(1000);
+      expect(dashboard.sales.totalCost).toBe(500);
+      expect(dashboard.production).toEqual({
+        count: 1,
+        portions: 5,
+        totalCost: 2500,
+      });
+      expect(dashboard.purchases.totalCost).toBe(2000);
+      expect(dashboard.counts.ingredients).toBe(2);
+    }
+
+    // Explícito del mes anterior: solo entra lo de ese mes.
+    const previousDashboard = await getDashboard(
+      `?from=${previous.start}&to=${previous.end}`
+    );
+
+    expect(previousDashboard.sales.count).toBe(1);
+    expect(previousDashboard.sales.totalAmount).toBe(4000);
+    expect(previousDashboard.sales.totalCost).toBe(1000);
+    expect(previousDashboard.production).toEqual({
+      count: 1,
+      portions: 5,
+      totalCost: 5000,
+    });
+    expect(previousDashboard.purchases.totalCost).toBe(4000);
+  });
+});
+
+describe("API de dashboard: bordes de día argentino (etapa E7.2)", () => {
+  it("asigna ventas y descartes al día argentino correcto y acumula la serie diaria", async () => {
+    const recipeId = await insertRecipeWithLines("Borde horario", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    // 2026-12-08T02:30Z = 07/12 23:30 ART.
+    await sellVianda({
+      soldAt: "2026-12-08T02:30:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 2000 }],
+    });
+    // 2026-12-09T02:30Z = 08/12 23:30 ART.
+    await sellVianda({
+      soldAt: "2026-12-09T02:30:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 1500 }],
+    });
+    // Un descarte también el 07/12 a la noche (hora argentina).
+    await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Roto",
+      discardedAt: "2026-12-08T02:30:00.000Z",
+    });
+
+    const seventh = await getDashboard("?from=2026-12-07&to=2026-12-07");
+    expect(seventh.sales).toEqual({
+      count: 1,
+      totalAmount: 2000,
+      totalCost: 1000,
+      grossProfit: 1000,
+      marginPct: 50,
+      unitsSold: 1,
+    });
+    expect(seventh.discards).toEqual({
+      count: 1,
+      totalLoss: 1000,
+      viandaLoss: 1000,
+      ingredientLoss: 0,
+      discardedViandas: 1,
+    });
+    expect(seventh.dailySeries).toEqual([
+      {
+        date: "2026-12-07",
+        totalAmount: 2000,
+        totalCost: 1000,
+        gain: 1000,
+        salesCount: 1,
+      },
+    ]);
+
+    const eighth = await getDashboard("?from=2026-12-08&to=2026-12-08");
+    expect(eighth.sales).toEqual({
+      count: 1,
+      totalAmount: 3000,
+      totalCost: 2000,
+      grossProfit: 1000,
+      marginPct: 33.33,
+      unitsSold: 2,
+    });
+    expect(eighth.discards.count).toBe(0);
+    expect(eighth.dailySeries).toEqual([
+      {
+        date: "2026-12-08",
+        totalAmount: 3000,
+        totalCost: 2000,
+        gain: 1000,
+        salesCount: 1,
+      },
+    ]);
+
+    const both = await getDashboard("?from=2026-12-07&to=2026-12-08");
+    expect(both.sales.count).toBe(2);
+    expect(both.dailySeries.map((day) => day.date)).toEqual([
+      "2026-12-07",
+      "2026-12-08",
+    ]);
+    expect(both.dailySeries.map((day) => day.totalAmount)).toEqual([2000, 3000]);
+  });
+});
+
+describe("API de dashboard: validación de rangos (etapa E7.2)", () => {
+  it("rechaza fechas inválidas y rangos invertidos", async () => {
+    await expectDashboardError(
+      "?from=2026-13-01&to=2026-12-31",
+      400,
+      DASHBOARD_INVALID_FILTER_DATE_ERROR
+    );
+    await expectDashboardError(
+      "?from=ayer&to=2026-12-31",
+      400,
+      DASHBOARD_INVALID_FILTER_DATE_ERROR
+    );
+    await expectDashboardError(
+      "?from=2026-12-31&to=2026-02-30",
+      400,
+      DASHBOARD_INVALID_FILTER_DATE_ERROR
+    );
+    await expectDashboardError(
+      "?from=2026-12-10&to=2026-12-01",
+      400,
+      DASHBOARD_INVALID_DATE_RANGE_ERROR
+    );
+  });
+
+  it("acepta 366 días inclusivos y rechaza 367", async () => {
+    // 2026-01-01 → 2027-01-01 son 365 días de diferencia: 366 inclusivos, el
+    // borde exacto que acepta `daysBetween(from, to) > 365`.
+    const accepted = await getDashboard("?from=2026-01-01&to=2027-01-01");
+
+    expect(accepted.period).toEqual({
+      from: "2026-01-01",
+      to: "2027-01-01",
+    });
+    expect(accepted.dailySeries).toHaveLength(366);
+
+    await expectDashboardError(
+      "?from=2026-01-01&to=2027-01-02",
+      400,
+      DASHBOARD_RANGE_TOO_LONG_ERROR
+    );
+  });
+
+  it("responde 405 a métodos que no son GET", async () => {
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const response = await api("/api/dashboard", { method });
+
+      expect(response.status).toBe(405);
+      expect(await response.json()).toEqual({
+        error: DASHBOARD_METHOD_NOT_ALLOWED_ERROR,
+      });
+    }
+  });
+});
+
+describe("API de dashboard: ventas con viandas y packs (etapa E7.2)", () => {
+  it("suma los snapshots de las ventas sin contar dos veces los componentes", async () => {
+    const milanesa = await insertRecipeWithLines("Milanesa", 1, [], 5, 1);
+    const pure = await insertRecipeWithLines("Puré", 1, [], 5, 1);
+    const flan = await insertRecipeWithLines("Flan", 1, [], 5, 1);
+
+    await insertProductionDirect({
+      recipeId: milanesa,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+    await insertProductionDirect({
+      recipeId: pure,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 25000,
+      costPerPortion: 2500,
+    });
+    await insertProductionDirect({
+      recipeId: flan,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 500,
+    });
+
+    // Mixta: 2 viandas de milanesa + 2 packs con 1 puré y 2 flanes cada uno.
+    const created = await sellPack({
+      soldAt: "2026-11-15T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: milanesa, quantity: 2, unitPrice: 3000 },
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 8000,
+          description: "Combo",
+          components: [
+            { recipeId: pure, quantity: 1 },
+            { recipeId: flan, quantity: 2 },
+          ],
+        },
+      ],
+    });
+    expect(created.sale.totalAmount).toBe(22000);
+    expect(created.sale.totalCost).toBe(9000);
+    await expectSaleCoherent(created.sale);
+
+    const dashboard = await getDashboard("?from=2026-11-01&to=2026-11-30");
+
+    expect(dashboard.sales).toEqual({
+      count: 1,
+      totalAmount: 22000,
+      totalCost: 9000,
+      grossProfit: 13000,
+      marginPct: 59.09,
+      unitsSold: 8,
+    });
+    expect(dashboard.afterDiscards).toBe(13000);
+
+    // Unidades reconstruidas desde los componentes (porción por vianda/pack).
+    const unitsByRecipe = new Map(
+      dashboard.topVarieties.map((row) => [row.recipeId, row.unitsSold])
+    );
+    expect(unitsByRecipe.get(milanesa)).toBe(2);
+    expect(unitsByRecipe.get(pure)).toBe(2);
+    expect(unitsByRecipe.get(flan)).toBe(4);
+    expect(
+      dashboard.topVarieties.reduce((total, row) => total + row.unitsSold, 0)
+    ).toBe(8);
+
+    // Costos por variedad = Σ `sale_line_components.total_cost` (no se duplica).
+    const costByRecipe = new Map(
+      dashboard.varietyCosts.map((row) => [row.recipeId, row.totalCost])
+    );
+    expect(costByRecipe.get(milanesa)).toBe(2000);
+    expect(costByRecipe.get(pure)).toBe(5000);
+    expect(costByRecipe.get(flan)).toBe(2000);
+    expect(
+      dashboard.varietyCosts.reduce((total, row) => total + row.totalCost, 0)
+    ).toBe(9000);
+
+    // Contraste con el historial: el dashboard refleja la venta guardada.
+    const stored = await listSalesApi("?from=2026-11-01&to=2026-11-30");
+    expect(stored).toHaveLength(1);
+    expect(stored[0].totalAmount).toBe(dashboard.sales.totalAmount);
+    expect(stored[0].totalCost).toBe(dashboard.sales.totalCost);
+  });
+});
+
+describe("API de dashboard: snapshot histórico de ventas (etapa E7.2)", () => {
+  it("no recalcula costos ni ganancias cuando después se produce más caro", async () => {
+    const octoberRecipe = await insertRecipeWithLines("Octubre", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: octoberRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-10-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 1000,
+    });
+
+    const octoberSale = await sellVianda({
+      soldAt: "2026-10-05T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: octoberRecipe, quantity: 2, unitPrice: 5000 },
+      ],
+    });
+    expect(octoberSale.sale.totalCost).toBe(2000);
+
+    const before = await getDashboard("?from=2026-10-01&to=2026-10-31");
+    expect(before.sales.totalAmount).toBe(10000);
+    expect(before.sales.totalCost).toBe(2000);
+    expect(before.sales.grossProfit).toBe(8000);
+
+    // Producción y venta posteriores y mucho más caras (otro período).
+    const novemberRecipe = await insertRecipeWithLines("Noviembre", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId: novemberRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-11-02T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 40000,
+      costPerPortion: 20000,
+    });
+    const novemberSale = await sellVianda({
+      soldAt: "2026-11-05T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: novemberRecipe, quantity: 1, unitPrice: 5000 },
+      ],
+    });
+    expect(novemberSale.sale.totalCost).toBe(20000);
+
+    // Los históricos del período anterior quedan congelados (el stock y las
+    // alertas sí son el estado actual y cambian por diseño).
+    const after = await getDashboard("?from=2026-10-01&to=2026-10-31");
+    expect(after.period).toEqual(before.period);
+    expect(after.sales).toEqual(before.sales);
+    expect(after.production).toEqual(before.production);
+    expect(after.discards).toEqual(before.discards);
+    expect(after.purchases).toEqual(before.purchases);
+    expect(after.afterDiscards).toBe(before.afterDiscards);
+    expect(after.topVarieties).toEqual(before.topVarieties);
+    expect(after.varietyCosts).toEqual(before.varietyCosts);
+    expect(after.dailySeries).toEqual(before.dailySeries);
+
+    // La venta nueva usa el costo caro y puede dejar ganancia negativa.
+    const novemberDashboard = await getDashboard(
+      "?from=2026-11-01&to=2026-11-30"
+    );
+    expect(novemberDashboard.sales.totalCost).toBe(20000);
+    expect(novemberDashboard.sales.grossProfit).toBe(-15000);
+    expect(novemberDashboard.sales.marginPct).toBe(-300);
+    expect(novemberDashboard.production).toEqual({
+      count: 1,
+      portions: 2,
+      totalCost: 40000,
+    });
+  });
+});
+
+describe("API de dashboard: resultado tras descartes (etapa E7.2)", () => {
+  it("resta solo las pérdidas del período y no las de fuera del rango", async () => {
+    const recipeId = await insertRecipeWithLines("Descartes", 1, [], 5, 1);
+    const productionId = await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-10-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    await sellVianda({
+      soldAt: "2026-10-05T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 3000 }],
+    });
+
+    const ingredientId = await createIngredient({
+      name: "Queso descarte",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-10-02",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    const [lot] = await lotsInFifoOrder(ingredientId);
+
+    // Dentro del período: 1 vianda (1000) + 2,5 kg de queso (2500).
+    await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Vencido",
+      discardedAt: "2026-10-10T12:00:00.000Z",
+    });
+    await discardIngredient({
+      itemType: "ingredient",
+      ingredientId,
+      lotId: lot.id,
+      quantity: 2.5,
+      reason: "Roto",
+      discardedAt: "2026-10-12T12:00:00.000Z",
+    });
+    // Fuera del período: no debe sumar a las pérdidas de octubre.
+    await discardVianda({
+      itemType: "vianda",
+      productionId,
+      quantity: 1,
+      reason: "Roto",
+      discardedAt: "2026-09-01T12:00:00.000Z",
+    });
+
+    const dashboard = await getDashboard("?from=2026-10-01&to=2026-10-31");
+
+    expect(dashboard.sales).toEqual({
+      count: 1,
+      totalAmount: 6000,
+      totalCost: 2000,
+      grossProfit: 4000,
+      marginPct: 66.67,
+      unitsSold: 2,
+    });
+    expect(dashboard.discards).toEqual({
+      count: 2,
+      totalLoss: 3500,
+      viandaLoss: 1000,
+      ingredientLoss: 2500,
+      discardedViandas: 1,
+    });
+    expect(dashboard.afterDiscards).toBe(500);
+  });
+});
+
+describe("API de dashboard: compras separadas de la ganancia (etapa E7.2)", () => {
+  it("suma las compras del período sin alterar la ganancia ni el resultado tras descartes", async () => {
+    const recipeId = await insertRecipeWithLines("Compras", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-10-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+    await sellVianda({
+      soldAt: "2026-10-06T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 3000 }],
+    });
+
+    // Compra dentro del período (2 × 2500) y compra fuera (3 × 3000).
+    await createIngredient({
+      name: "Compra dentro",
+      quantity: 2,
+      totalCost: 5000,
+      purchaseDate: "2026-10-05",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    await createIngredient({
+      name: "Compra fuera",
+      quantity: 3,
+      totalCost: 9000,
+      purchaseDate: "2026-09-15",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    const dashboard = await getDashboard("?from=2026-10-01&to=2026-10-31");
+
+    expect(dashboard.purchases).toEqual({ totalCost: 5000 });
+    expect(dashboard.sales.totalAmount).toBe(3000);
+    expect(dashboard.sales.totalCost).toBe(1000);
+    expect(dashboard.sales.grossProfit).toBe(2000);
+    expect(dashboard.afterDiscards).toBe(2000);
+  });
+});
+
+describe("API de dashboard: top de variedades y costos por variedad (etapa E7.2)", () => {
+  it("ordena y limita a cinco, reconstruye unidades y no expone ingreso por variedad", async () => {
+    const names = [
+      "Variedad uno",
+      "Variedad dos",
+      "Variedad tres",
+      "Variedad cuatro",
+      "Variedad cinco",
+      "Variedad seis",
+    ];
+    const portionCosts = [100, 200, 300, 400, 500, 700];
+    const recipes: number[] = [];
+
+    for (let index = 0; index < names.length; index += 1) {
+      const recipeId = await insertRecipeWithLines(names[index], 1, [], 5, 1);
+      recipes.push(recipeId);
+      await insertProductionDirect({
+        recipeId,
+        portions: 10,
+        remainingPortions: 10,
+        producedAt: "2026-11-01T12:00:00.000Z",
+        expirationDate: "2099-12-31",
+        totalCost: portionCosts[index] * 10,
+        costPerPortion: portionCosts[index],
+      });
+    }
+
+    // Unidades: 6, 5, 4, 2 y 3 (viandas) + 1 (pack de la variedad seis).
+    await sellPack({
+      soldAt: "2026-11-20T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: recipes[0], quantity: 6, unitPrice: 1000 },
+        { kind: "vianda", recipeId: recipes[1], quantity: 5, unitPrice: 1000 },
+        {
+          kind: "pack",
+          quantity: 2,
+          unitPrice: 3000,
+          components: [
+            { recipeId: recipes[2], quantity: 2 },
+            { recipeId: recipes[3], quantity: 1 },
+          ],
+        },
+        { kind: "vianda", recipeId: recipes[4], quantity: 3, unitPrice: 1000 },
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 500,
+          components: [{ recipeId: recipes[5], quantity: 1 }],
+        },
+      ],
+    });
+
+    const dashboard = await getDashboard("?from=2026-11-01&to=2026-11-30");
+
+    expect(dashboard.sales.totalAmount).toBe(20500);
+    expect(dashboard.sales.totalCost).toBe(5800);
+    expect(dashboard.sales.unitsSold).toBe(21);
+
+    // Top por unidades DESC, máximo 5 y solo variedades con unidades > 0.
+    expect(dashboard.topVarieties).toHaveLength(5);
+    expect(dashboard.topVarieties.map((row) => row.recipeId)).toEqual([
+      recipes[0],
+      recipes[1],
+      recipes[2],
+      recipes[4],
+      recipes[3],
+    ]);
+    expect(dashboard.topVarieties.map((row) => row.unitsSold)).toEqual([
+      6, 5, 4, 3, 2,
+    ]);
+    expect(
+      dashboard.topVarieties.some((row) => row.recipeId === recipes[5])
+    ).toBe(false);
+    // Sin ingreso ni margen por variedad: la forma queda fijada.
+    expect(Object.keys(dashboard.topVarieties[0]).sort()).toEqual([
+      "recipeId",
+      "recipeName",
+      "unitsSold",
+    ]);
+
+    // Costos por variedad = Σ `total_cost` de componentes, DESC y máximo 5.
+    expect(dashboard.varietyCosts).toHaveLength(5);
+    expect(dashboard.varietyCosts.map((row) => row.recipeId)).toEqual([
+      recipes[4],
+      recipes[2],
+      recipes[1],
+      recipes[3],
+      recipes[5],
+    ]);
+    expect(dashboard.varietyCosts.map((row) => row.totalCost)).toEqual([
+      1500, 1200, 1000, 800, 700,
+    ]);
+    expect(Object.keys(dashboard.varietyCosts[0]).sort()).toEqual([
+      "recipeId",
+      "recipeName",
+      "totalCost",
+      "unitsSold",
+    ]);
+    expect(
+      dashboard.varietyCosts.some((row) => row.recipeId === recipes[0])
+    ).toBe(false);
+  });
+});
+
+describe("API de dashboard: producción del período (etapa E7.2)", () => {
+  it("cuenta producciones y suma porciones y costo por produced_at inclusivo", async () => {
+    const recipeId = await insertRecipeWithLines("Producción", 1, [], 5, 1);
+
+    // Borde inferior exacto (01/12 00:00 ART) y borde superior del rango.
+    await insertProductionDirect({
+      recipeId,
+      portions: 4,
+      remainingPortions: 4,
+      producedAt: "2026-12-01T03:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2000,
+      costPerPortion: 500,
+    });
+    await insertProductionDirect({
+      recipeId,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-12-31T23:59:59.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 500,
+    });
+    // Fuera del rango: un día antes y el 01/01 00:00 ART (borde exclusivo).
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-30T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 9999,
+      costPerPortion: 999.9,
+    });
+    await insertProductionDirect({
+      recipeId,
+      portions: 7,
+      remainingPortions: 7,
+      producedAt: "2027-01-01T03:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 7000,
+      costPerPortion: 1000,
+    });
+
+    const dashboard = await getDashboard("?from=2026-12-01&to=2026-12-31");
+
+    expect(dashboard.production).toEqual({
+      count: 2,
+      portions: 6,
+      totalCost: 3000,
+    });
+  });
+});
+
+describe("API de dashboard: stock y alertas de viandas (etapa E7.2)", () => {
+  it("ignora el período y refleja el stock vendible, su valuación y los vencimientos actuales", async () => {
+    const today = todayInArgentina();
+    const yesterday = addDaysToDate(today, -1);
+    const inSevenDays = addDaysToDate(today, 7);
+    const inEightDays = addDaysToDate(today, 8);
+
+    const todayRecipe = await insertRecipeWithLines("Vianda hoy", 1, [], 5, 1);
+    const sevenRecipe = await insertRecipeWithLines("Vianda siete", 1, [], 5, 1);
+    const eightRecipe = await insertRecipeWithLines("Vianda ocho", 1, [], 5, 1);
+    const expiredRecipe = await insertRecipeWithLines(
+      "Vianda vencida",
+      1,
+      [],
+      5,
+      1
+    );
+    const farRecipe = await insertRecipeWithLines("Vianda lejana", 1, [], 5, 1);
+
+    // Vence hoy: todavía es vendible y entra en "por vencer" (D4).
+    const todayProduction = await insertProductionDirect({
+      recipeId: todayRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: today,
+      totalCost: 1000,
+      costPerPortion: 500,
+    });
+    const sevenProduction = await insertProductionDirect({
+      recipeId: sevenRecipe,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: inSevenDays,
+      totalCost: 300,
+      costPerPortion: 300,
+    });
+    const eightProduction = await insertProductionDirect({
+      recipeId: eightRecipe,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: inEightDays,
+      totalCost: 300,
+      costPerPortion: 300,
+    });
+    const expiredProduction = await insertProductionDirect({
+      recipeId: expiredRecipe,
+      portions: 3,
+      remainingPortions: 3,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: yesterday,
+      totalCost: 1200,
+      costPerPortion: 400,
+    });
+    await insertProductionDirect({
+      recipeId: farRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-01-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 5000,
+      costPerPortion: 1000,
+    });
+
+    await createIngredient({
+      name: "Inventario vigente",
+      quantity: 2,
+      totalCost: 2000,
+      purchaseDate: "2026-01-01",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    // Período histórico viejo: los bloques actuales no dependen de él.
+    const dashboard = await getDashboard("?from=2020-01-01&to=2020-01-02");
+
+    expect(dashboard.stock).toEqual({
+      viandasAvailable: 9,
+      viandasValue: 6600,
+      varietiesWithStock: 4,
+      inventoryValue: 2000,
+    });
+    expect(dashboard.alerts.expiringViandas.map((row) => row.productionId)).toEqual(
+      [todayProduction, sevenProduction]
+    );
+    expect(
+      dashboard.alerts.expiringViandas.map((row) => row.expirationDate)
+    ).toEqual([today, inSevenDays]);
+    expect(dashboard.alerts.expiredViandasWithStock).toEqual([
+      {
+        productionId: expiredProduction,
+        recipeId: expiredRecipe,
+        recipeName: "Vianda vencida",
+        remainingPortions: 3,
+        expirationDate: yesterday,
+      },
+    ]);
+    expect(dashboard.alerts.lowStock).toEqual([]);
+    expect(dashboard.alerts.expiringIngredients).toEqual([]);
+    expect(dashboard.counts).toEqual({
+      ingredients: 1,
+      recipes: 5,
+      lowStockCount: 0,
+    });
+    // La vianda que vence en 8 días no está "por vencer" ni vencida.
+    expect(eightProduction).toBeGreaterThan(0);
+    expect(
+      dashboard.alerts.expiringViandas.some(
+        (row) => row.productionId === eightProduction
+      )
+    ).toBe(false);
+    expect(
+      dashboard.alerts.expiredViandasWithStock.some(
+        (row) => row.productionId === eightProduction
+      )
+    ).toBe(false);
+  });
+});
+
+describe("API de dashboard: stock bajo y por vencer de ingredientes (etapa E7.2)", () => {
+  it("aplica los bordes de stock bajo, vencidos, inactivos y la ventana de 7 días", async () => {
+    const today = todayInArgentina();
+    const yesterday = addDaysToDate(today, -1);
+    const inSevenDays = addDaysToDate(today, 7);
+    const inEightDays = addDaysToDate(today, 8);
+
+    // Disponible == mínimo: cuenta como stock bajo.
+    const atLimit = await createIngredient({
+      name: "Aceite justo",
+      quantity: 2,
+      totalCost: 2000,
+      purchaseDate: "2026-01-01",
+      expirationDate: "2099-12-31",
+      minStock: 2,
+    });
+    // 10 kg vencidos + 3 kg vigentes: el disponible (3) es el que se compara.
+    const withExpired = await createIngredient({
+      name: "Arroz con vencido",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-01-01",
+      expirationDate: yesterday,
+      minStock: 5,
+    });
+    await addPurchase(withExpired, {
+      quantity: 3,
+      totalCost: 3000,
+      purchaseDate: "2026-01-02",
+      expirationDate: "2099-12-31",
+    });
+    // Inactivo con bajo stock: no cuenta para la alerta pero sí para el total.
+    const inactive = await createIngredient({
+      name: "Café inactivo",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-01-01",
+      expirationDate: "2099-12-31",
+      minStock: 5,
+    });
+    await deactivateIngredient(inactive);
+
+    const expiring7 = await createIngredient({
+      name: "Dulce por vencer",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-01-01",
+      expirationDate: inSevenDays,
+      minStock: 0,
+    });
+    await createIngredient({
+      name: "Especias fuera",
+      quantity: 10,
+      totalCost: 10000,
+      purchaseDate: "2026-01-01",
+      expirationDate: inEightDays,
+      minStock: 0,
+    });
+    const expiresToday = await createIngredient({
+      name: "Fideos hoy",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-01-01",
+      expirationDate: today,
+      minStock: 0,
+    });
+
+    const dashboard = await getDashboard("?from=2020-01-01&to=2020-01-02");
+
+    expect(dashboard.alerts.lowStock).toEqual([
+      {
+        ingredientId: atLimit,
+        name: "Aceite justo",
+        availableStock: 2,
+        minStock: 2,
+        unit: "kg",
+      },
+      {
+        ingredientId: withExpired,
+        name: "Arroz con vencido",
+        availableStock: 3,
+        minStock: 5,
+        unit: "kg",
+      },
+    ]);
+    expect(dashboard.counts.lowStockCount).toBe(2);
+    expect(dashboard.counts.ingredients).toBe(6);
+    expect(dashboard.counts.recipes).toBe(0);
+
+    // Hoy y hoy + 7 entran; hoy + 8 no. El lote vencido no está "por vencer".
+    expect(
+      dashboard.alerts.expiringIngredients.map((row) => row.ingredientId)
+    ).toEqual([expiresToday, expiring7]);
+    expect(
+      dashboard.alerts.expiringIngredients.map((row) => row.expirationDate)
+    ).toEqual([today, inSevenDays]);
+    expect(
+      dashboard.alerts.expiringIngredients.map((row) => row.remainingQuantity)
+    ).toEqual([1, 10]);
+
+    // Valor de inventario: incluye vencidos e inactivos (definición vigente).
+    expect(dashboard.stock).toEqual({
+      viandasAvailable: 0,
+      viandasValue: 0,
+      varietiesWithStock: 0,
+      inventoryValue: 37000,
+    });
+    expect(dashboard.alerts.expiringViandas).toEqual([]);
+    expect(dashboard.alerts.expiredViandasWithStock).toEqual([]);
+  });
+});
+
+describe("API de dashboard: serie diaria (etapa E7.2)", () => {
+  it("incluye todos los días del rango con ganancia cero en los días sin ventas", async () => {
+    const recipeId = await insertRecipeWithLines("Serie", 1, [], 5, 1);
+    await insertProductionDirect({
+      recipeId,
+      portions: 10,
+      remainingPortions: 10,
+      producedAt: "2026-11-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 10000,
+      costPerPortion: 1000,
+    });
+
+    await sellVianda({
+      soldAt: "2026-11-10T15:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 1, unitPrice: 4000 }],
+    });
+    await sellVianda({
+      soldAt: "2026-11-12T15:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId, quantity: 2, unitPrice: 2500 }],
+    });
+
+    const dashboard = await getDashboard("?from=2026-11-10&to=2026-11-12");
+
+    expect(dashboard.dailySeries).toEqual([
+      {
+        date: "2026-11-10",
+        totalAmount: 4000,
+        totalCost: 1000,
+        gain: 3000,
+        salesCount: 1,
+      },
+      {
+        date: "2026-11-11",
+        totalAmount: 0,
+        totalCost: 0,
+        gain: 0,
+        salesCount: 0,
+      },
+      {
+        date: "2026-11-12",
+        totalAmount: 5000,
+        totalCost: 2000,
+        gain: 3000,
+        salesCount: 1,
+      },
+    ]);
+    expect(dashboard.sales).toEqual({
+      count: 2,
+      totalAmount: 9000,
+      totalCost: 3000,
+      grossProfit: 6000,
+      marginPct: 66.67,
+      unitsSold: 3,
+    });
+  });
+});

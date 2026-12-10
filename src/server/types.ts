@@ -165,3 +165,65 @@ export type PurchaseRow = {
   expiration_date: string | null;
   active: number;
 };
+
+/**
+ * Fila de `sales` (cabecera de venta), alineada a la migración 0004.
+ * `total_amount` y `total_cost` son snapshot: la ganancia histórica no se
+ * recalcula aunque cambien precios o costos (§3.6).
+ */
+export type SaleRow = {
+  id: number;
+  sold_at: string;
+  customer_name: string | null;
+  payment_method: string | null;
+  channel: string | null;
+  notes: string | null;
+  total_amount: number;
+  total_cost: number;
+  created_at: string;
+};
+
+/**
+ * Venta del listado con la cantidad de líneas resuelta por subconsulta, para no
+ * traer todas las líneas solo para contarlas.
+ */
+export type SaleWithLineCountRow = SaleRow & {
+  lines_count: number;
+};
+
+/**
+ * Fila de `sale_lines` (vianda individual o pack personalizado). En 1.0 el
+ * `description` de una vianda es `NULL`; el pack lo usará en E6.3.
+ */
+export type SaleLineRow = {
+  id: number;
+  sale_id: number;
+  kind: string;
+  description: string | null;
+  quantity: number;
+  unit_price: number;
+  total_price: number;
+  total_cost: number;
+};
+
+/**
+ * Fila de `sale_line_components`: cuánto se consumió de una producción concreta
+ * y su costo unitario snapshot (FIFO de viandas, §4.4).
+ */
+export type SaleLineComponentRow = {
+  id: number;
+  sale_line_id: number;
+  production_id: number;
+  quantity: number;
+  unit_cost: number;
+  total_cost: number;
+};
+
+/**
+ * Componente con la receta resuelta por join (producción -> receta) para el
+ * detalle de la venta y la respuesta del alta.
+ */
+export type SaleLineComponentWithRecipeRow = SaleLineComponentRow & {
+  recipe_id: number;
+  recipe_name: string;
+};

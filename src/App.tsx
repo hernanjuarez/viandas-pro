@@ -51,13 +51,15 @@ import {
   toInventoryQuantity,
   type IngredientUnit,
 } from "./shared/units";
+import SalesSection from "./components/SalesSection";
+import DashboardSection from "./components/DashboardSection";
 
 const menuItems = [
   { label: "Dashboard", icon: LayoutDashboard, available: true },
   { label: "Ingredientes", icon: Package, available: true },
   { label: "Recetas", icon: ChefHat, available: true },
   { label: "Producción", icon: ClipboardList, available: true },
-  { label: "Ventas", icon: ShoppingCart, available: false },
+  { label: "Ventas", icon: ShoppingCart, available: true },
   { label: "Descartes", icon: Trash2, available: true },
 ];
 
@@ -744,6 +746,15 @@ function App() {
       setViandasLoading(false);
     }
   }, []);
+
+  /**
+   * Tras una venta el stock de viandas cambia. SalesSection recarga su propia
+   * disponibilidad; acá se actualizan los datos que muestra el resto de la app.
+   */
+  const handleSaleRegistered = useCallback(() => {
+    void loadViandas();
+    void loadProductions();
+  }, [loadViandas, loadProductions]);
 
   /**
    * Historial de descartes, del más reciente al más antiguo. Los filtros viajan
@@ -2645,77 +2656,7 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
 
           {!loading && !loadError && (
             <>
-          {activeSection === "Dashboard" && (
-            <>
-              <div className="welcome-section">
-                <div>
-                  <span className="eyebrow">RESUMEN GENERAL</span>
-                  <h1>{activeSection}</h1>
-                  <p>Bienvenido a tu centro de gestión gastronómica.</p>
-                </div>
-              </div>
-
-              <div className="welcome-card">
-                <div>
-                  <span>VIANDAS PRO</span>
-                  <h2>Todo tu negocio, en un solo lugar.</h2>
-                  <p>
-                    Gestioná ingredientes, recetas y producción desde una única
-                    plataforma.
-                  </p>
-                </div>
-
-                <div className="welcome-decoration">
-                  <Leaf size={75} />
-                </div>
-              </div>
-
-              <div className="section-heading">
-                <h2>Resumen del negocio</h2>
-                <span>Indicadores principales</span>
-              </div>
-
-              <div className="stats-grid">
-                <div className="stat-card">
-                  <div className="stat-icon green">
-                    <Package size={21} />
-                  </div>
-                  <span>Ingredientes registrados</span>
-                  <strong>{ingredients.length}</strong>
-                  <small>Ingredientes cargados</small>
-                </div>
-
-                <div className="stat-card">
-                  <div className="stat-icon orange">
-                    <Package size={21} />
-                  </div>
-                  <span>Stock bajo</span>
-                  <strong>{lowStockCount}</strong>
-                  <small>Requieren atención</small>
-                </div>
-
-                <div className="stat-card">
-                  <div className="stat-icon purple">
-                    <ChefHat size={21} />
-                  </div>
-                  <span>Recetas cargadas</span>
-                  <strong>{recipes.length}</strong>
-                  <small>Recetas registradas</small>
-                </div>
-
-                <div className="stat-card">
-                  <div className="stat-icon blue">
-                    <Package size={21} />
-                  </div>
-                  <span>Valor del inventario</span>
-                  <strong>
-                    ${formatMoney(totalInventoryValue)}
-                  </strong>
-                  <small>Stock valorizado</small>
-                </div>
-              </div>
-            </>
-          )}
+          {activeSection === "Dashboard" && <DashboardSection />}
 
           {activeSection === "Ingredientes" && (
             <>
@@ -4284,6 +4225,10 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
                 </>
               )}
             </>
+          )}
+
+          {activeSection === "Ventas" && (
+            <SalesSection onSaleRegistered={handleSaleRegistered} />
           )}
 
           {selectedRecipeId !== null && (

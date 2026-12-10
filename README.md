@@ -2,7 +2,7 @@
 
 Sistema de gestión para un emprendimiento de viandas: ingredientes, inventario, compras, recetas, producción, ventas y resultados del negocio.
 
-> Estado: **MVP 1.0 en desarrollo (E5 Descartes cerrado en local)**. Ingredientes, recetas, producción y descartes funcionan con validación manual aprobada; la base D1 local tiene migraciones `0001`–`0006` aplicadas (E5 no agregó migración: reutiliza la tabla `discards` de `0004`) y está vacía de datos comerciales de origen (las pruebas locales generan datos de desarrollo). El alcance y las reglas están en [`AGENTS.md`](./AGENTS.md) (fuente de verdad).
+> Estado: **MVP 1.0 en desarrollo (E7 Dashboard cerrado en local)**. Ingredientes, recetas, producción, descartes, ventas y dashboard funcionan con validación manual aprobada; la base D1 local tiene migraciones `0001`–`0006` aplicadas (E5, E6 y E7 no agregaron migración: reutilizan las tablas de `0004` y las existentes) y está vacía de datos comerciales de origen (las pruebas locales generan datos de desarrollo). El alcance y las reglas están en [`AGENTS.md`](./AGENTS.md) (fuente de verdad).
 
 ## Tecnologías
 
@@ -77,7 +77,7 @@ npm run build
 
 Los tests levantan el Worker en Miniflare y aplican las migraciones reales (`migrations/*.sql`):
 
-- `test/index.spec.ts`: API de ingredientes, compras, recetas (incluye E3 y reactivación), producción (alta con FIFO, vencimiento/zona horaria, stock insuficiente y atomicidad, validaciones y listados) y descartes E5 (alta de viandas e ingredientes por lote con descuento atómico y snapshots de costo, stock insuficiente sin escrituras, validaciones, `includeExpired`, historial con filtros por tipo/fecha y concurrencia). Suite actual: **385 tests** en 9 archivos.
+- `test/index.spec.ts`: API de ingredientes, compras, recetas (incluye E3 y reactivación), producción (alta con FIFO, vencimiento/zona horaria, stock insuficiente y atomicidad, validaciones y listados), descartes E5 (alta de viandas e ingredientes por lote con descuento atómico y snapshots de costo, stock insuficiente sin escrituras, validaciones, `includeExpired`, historial con filtros por tipo/fecha y concurrencia) y ventas E6 (viandas y packs con asignación FIFO por variedad, snapshots y ganancia, descuento atómico con `RETURNING` en batch, packs divididos entre producciones sin redondear proporciones, rollback y concurrencia venta/venta y venta/descarte, validaciones e historial/detalle) y dashboard E7 (agregados por período desde snapshots sin doble conteo de packs, defecto de mes actual argentino, bordes de día argentino, rango máximo 366 días, serie diaria, compras separadas de la ganancia, stock actual y alertas de vencimiento a 7 días). Suite actual: **446 tests** en 9 archivos.
 - `test/migrations.spec.ts`: esquema/migraciones, backfill, normalización de unidades y guardas.
 - `test/shared/*.spec.ts`: módulos compartidos de dinero, unidades, FIFO, costos y fechas.
 
@@ -99,6 +99,7 @@ Antes de compartir la URL, tené en cuenta que **el MVP no tiene autenticación*
 │   ├── App.tsx            Interfaz React
 │   ├── index.css          Estilos
 │   ├── main.tsx           Punto de entrada
+│   ├── components/        Secciones de UI extraídas (Ventas, Dashboard)
 │   ├── shared/            Dinero, unidades, FIFO, costos y fechas (compartido y testeado)
 │   └── server/            API del Worker dividida por recurso (ingredientes, recetas, producción, descartes, etc.)
 ├── test/                  Tests de la API, migraciones y módulos compartidos
@@ -116,11 +117,11 @@ Antes de compartir la URL, tené en cuenta que **el MVP no tiene autenticación*
 | Compras y costos | Funcional (compra + historial; sin edición de compras) |
 | Recetas (alta, listado, detalle, edición, baja lógica, reactivación y costo por porción) | Funcional (E3 cerrado + reactivación; validación manual aprobada) |
 | Producción con descuento de stock | Funcional (E4 cerrado: alta, consumo FIFO, costo real, stock de viandas e historial) |
-| Ventas individuales y packs personalizados | Pendiente |
+| Ventas individuales y packs personalizados | Funcional (E6 cerrado: venta de viandas y packs con asignación FIFO, snapshots de costo y ganancia, descuento atómico, historial/detalle y UI `SalesSection`) |
 | Descartes y pérdidas | Funcional (E5 cerrado: descarte de viandas e ingredientes por lote con descuento atómico de stock, costo snapshot y pérdida, historial con filtros por tipo/fecha y UI) |
-| Dashboard con ingresos, costos y ganancias | Parcial: indicadores de stock y recetas |
+| Dashboard con ingresos, costos y ganancias | Funcional (E7 cerrado: indicadores del período desde snapshots —facturación, costo, ganancia bruta, margen, producción, descartes y resultado estimado tras descartes—, compras como inversión separada, serie diaria, top variedades/costos y bloque actual con stock/alalertas; sin gastos fijos/impuestos registrados, no es ganancia neta) |
 
-El esquema del MVP está aplicado en local (migraciones `0001`–`0006`): ingredientes/nutrición, recetas, producción, ventas, componentes y descartes existen en la base; de negocio ya están implementados ingredientes, recetas, producción y descartes, y falta la pantalla/flujo de ventas (E6).
+El esquema del MVP está aplicado en local (migraciones `0001`–`0006`): ingredientes/nutrición, recetas, producción, ventas, componentes y descartes existen en la base; de negocio ya están implementados ingredientes, recetas, producción, descartes, ventas y dashboard, y falta el cierre/refactor/deploy (E8). La ganancia por venta se calcula y guarda como snapshot (precios y costos históricos) y el Dashboard la expone agregada por período como ganancia bruta y resultado estimado tras descartes; no es ganancia neta porque no hay gastos fijos ni impuestos registrados.
 
 El detalle de etapas, reglas de negocio y definición de terminado está en [`AGENTS.md`](./AGENTS.md).
 
