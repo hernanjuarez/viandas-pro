@@ -16,7 +16,7 @@ import {
 } from "../shared/fifo";
 import { multiplyMoney } from "../shared/money";
 import { inactiveIngredientProductionMessage } from "./errors";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import { isStockGuardError } from "./stock";
 import type {
   ProductionLotRow,
@@ -209,7 +209,7 @@ const PRODUCTION_SELECT = `SELECT
     p.created_at AS created_at,
     r.name AS recipe_name
   FROM productions AS p
-  JOIN recipes AS r ON r.id = p.recipe_id`;
+  JOIN recipes AS r ON r.id = p.recipe_id AND r.business_id = p.business_id`;
 
 function toProductionResponse(row: ProductionWithRecipeRow) {
   return {
@@ -280,13 +280,16 @@ const NEW_PRODUCTION_ID = "(SELECT MAX(id) FROM productions)";
 /**
  * Un statement por consumo. No se usa un `INSERT ... SELECT ... UNION ALL`
  * multi-fila porque un compound SELECT admite como máximo 5 términos en D1
- * (y `last_insert_rowid()` se reevalúa fila por fila). Cada statement usa 5
+ * (y `last_insert_rowid()` se reevalúa fila por fila). Cada statement usa 6
  * parámetros, muy por debajo del máximo de 100 por query, y no impone un
- * límite artificial de consumos.
+ * límite artificial de consumos. E8.1.3: el `production_id` se resuelve con el
+ * `MAX(id)` intra-batch (la cabecera ya se insertó en el mismo batch
+ * serializado; el id es global y el nuevo siempre es el máximo), y el
+ * `business_id` viaja como bind explícito, no derivado por subconsulta.
  */
 const INSERT_PRODUCTION_ITEM = `INSERT INTO production_items
-      (production_id, ingredient_id, lot_id, quantity, unit_cost, total_cost)
-    SELECT ${NEW_PRODUCTION_ID}, ?, ?, ?, ?, ?`;
+      (production_id, ingredient_id, lot_id, quantity, unit_cost, total_cost, business_id)
+    SELECT ${NEW_PRODUCTION_ID}, ?, ?, ?, ?, ?, ?`;
 
 /**
  * Descuento condicional de un lote. La guarda `remaining_quantity >= ?2` evita
@@ -299,7 +302,7 @@ const DECREMENT_LOT_STOCK = `UPDATE ingredient_lots
             THEN ROUND(remaining_quantity - ?2, 3)
           ELSE json_extract('not-json', '$')
         END
-  WHERE id = ?1 AND ingredient_id = ?3`;
+  WHERE id = ?1 AND ingredient_id = ?3 AND business_id = ?4`;
 
 /**
  * Alta de producción (E4.2): valida receta, ingredientes y stock disponible;
@@ -309,7 +312,8 @@ const DECREMENT_LOT_STOCK = `UPDATE ingredient_lots
  */
 async function createProduction(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
   const data = await readProductionBody(request);
   const validation = parseProductionRequest(data);
@@ -322,8 +326,10 @@ async function createProduction(
 
   try {
     const recipe = await env.viandas_pro_db
-      .prepare("SELECT * FROM recipes WHERE id = ?")
-      .bind(input.recipeId)
+      .prepare(
+        "SELECT * FROM recipes WHERE id = ? AND business_id = ?"
+      )
+      .bind(input.recipeId, businessId)
       .first<RecipeRow>();
 
     if (!recipe) {
@@ -340,7 +346,9 @@ async function createProduction(
 
     // LEFT JOIN a propósito: una fila de receta que apunta a un ingrediente
     // inexistente llega con `ingredient_name`/`active` en NULL y se rechaza abajo
-    // en vez de desaparecer silenciosamente del cálculo.
+    // en vez de desaparecer silenciosamente del cálculo. E8.1.3: la línea se lee
+    // solo si es del negocio y el JOIN exige que el ingrediente sea del mismo
+    // negocio que la línea; una línea cruzada legacy queda en NULL y se rechaza.
     const recipeIngredientsResult = await env.viandas_pro_db
       .prepare(
         `SELECT ri.ingredient_id AS ingredient_id,
@@ -348,11 +356,12 @@ async function createProduction(
                 i.name AS ingredient_name,
                 i.active AS active
            FROM recipe_ingredients AS ri
-           LEFT JOIN ingredients AS i ON i.id = ri.ingredient_id
-          WHERE ri.recipe_id = ?
+           LEFT JOIN ingredients AS i
+             ON i.id = ri.ingredient_id AND i.business_id = ri.business_id
+          WHERE ri.recipe_id = ? AND ri.business_id = ?
           ORDER BY ri.id ASC`
       )
-      .bind(input.recipeId)
+      .bind(input.recipeId, businessId)
       .all<RecipeIngredientProductionRow>();
 
     const recipeRows = recipeIngredientsResult.results;
@@ -419,11 +428,12 @@ async function createProduction(
         `SELECT id, ingredient_id, remaining_quantity, unit_cost,
                 purchase_date, expiration_date
            FROM ingredient_lots
-          WHERE remaining_quantity > 0
+          WHERE business_id = ?
+            AND remaining_quantity > 0
             AND ingredient_id IN (${placeholders})
           ORDER BY purchase_date ASC, id ASC`
       )
-      .bind(...ingredientIds)
+      .bind(businessId, ...ingredientIds)
       .all<ProductionLotRow>();
 
     const lotsByIngredient = new Map<number, FifoStockEntry[]>();
@@ -520,8 +530,8 @@ async function createProduction(
         .prepare(
           `INSERT INTO productions
              (recipe_id, portions, remaining_portions, produced_at,
-              expiration_date, total_cost, cost_per_portion, notes)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+              expiration_date, total_cost, cost_per_portion, notes, business_id)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           recipe.id,
@@ -531,7 +541,8 @@ async function createProduction(
           expirationDate,
           totalCost,
           costPerPortion,
-          input.notes
+          input.notes,
+          businessId
         ),
       ...consumptionRecords.map((consumption) =>
         env.viandas_pro_db
@@ -539,7 +550,8 @@ async function createProduction(
           .bind(
             consumption.lotId,
             consumption.quantity,
-            consumption.ingredientId
+            consumption.ingredientId,
+            businessId
           )
       ),
       ...consumptionRecords.map((consumption) =>
@@ -548,7 +560,8 @@ async function createProduction(
           consumption.lotId,
           consumption.quantity,
           consumption.unitCost,
-          consumption.totalCost
+          consumption.totalCost,
+          businessId
         )
       ),
     ];
@@ -612,10 +625,16 @@ async function createProduction(
  */
 export async function handleProductions(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method === "POST") {
-    return createProduction(request, env);
+    return createProduction(request, env, businessId);
   }
 
   if (request.method !== "GET") {
@@ -624,7 +643,12 @@ export async function handleProductions(
 
   try {
     const { results } = await env.viandas_pro_db
-      .prepare(`${PRODUCTION_SELECT} ORDER BY p.produced_at DESC, p.id DESC`)
+      .prepare(
+        `${PRODUCTION_SELECT}
+        WHERE p.business_id = ?
+        ORDER BY p.produced_at DESC, p.id DESC`
+      )
+      .bind(businessId)
       .all<ProductionWithRecipeRow>();
 
     return json(results.map(toProductionResponse));
@@ -650,8 +674,14 @@ export async function handleProductions(
  */
 export async function handleViandas(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method !== "GET") {
     return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);
   }
@@ -662,19 +692,23 @@ export async function handleViandas(
   try {
     const today = todayInArgentina();
     const statement = includeExpired
-      ? env.viandas_pro_db.prepare(
-          `${PRODUCTION_SELECT}
-        WHERE p.remaining_portions > 0
+      ? env.viandas_pro_db
+          .prepare(
+            `${PRODUCTION_SELECT}
+        WHERE p.business_id = ?
+          AND p.remaining_portions > 0
         ORDER BY p.produced_at ASC, p.id ASC`
-        )
+          )
+          .bind(businessId)
       : env.viandas_pro_db
           .prepare(
             `${PRODUCTION_SELECT}
-        WHERE p.remaining_portions > 0
+        WHERE p.business_id = ?
+          AND p.remaining_portions > 0
           AND p.expiration_date >= ?
         ORDER BY p.produced_at ASC, p.id ASC`
           )
-          .bind(today);
+          .bind(businessId, today);
 
     const { results } = await statement.all<ProductionWithRecipeRow>();
 

@@ -29,13 +29,24 @@ function isMissingTableError(error: unknown): boolean {
   return /no such table/i.test(message);
 }
 
-export async function listIngredientsWithLots(db: D1Database) {
+export async function listIngredientsWithLots(
+  db: D1Database,
+  businessId: number
+) {
+  // E8.1.3: el listado y sus tablas hijas se limitan al negocio de la sesión.
+  // Los ids de ingrediente/lote son globales, pero se filtra también cada hija
+  // por `business_id` como defensa aunque la FK sea simple: una fila con otro
+  // negocio nunca debe aparecer en el detalle de un ingrediente propio.
   const ingredientsResult = await db
-    .prepare("SELECT * FROM ingredients ORDER BY name ASC")
+    .prepare("SELECT * FROM ingredients WHERE business_id = ? ORDER BY name ASC")
+    .bind(businessId)
     .all<IngredientRow>();
 
   const lotsResult = await db
-    .prepare("SELECT * FROM ingredient_lots ORDER BY id ASC")
+    .prepare(
+      "SELECT * FROM ingredient_lots WHERE business_id = ? ORDER BY id ASC"
+    )
+    .bind(businessId)
     .all<LotRow>();
 
   // La nutrición vive en otra tabla (una fila por ingrediente, migración 0006).
@@ -49,7 +60,10 @@ export async function listIngredientsWithLots(db: D1Database) {
 
   try {
     const nutritionResult = await db
-      .prepare("SELECT * FROM ingredient_nutrition")
+      .prepare(
+        "SELECT * FROM ingredient_nutrition WHERE business_id = ?"
+      )
+      .bind(businessId)
       .all<IngredientNutritionRow>();
 
     nutritionRows = nutritionResult.results;

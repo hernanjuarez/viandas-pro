@@ -16,6 +16,7 @@ import {
   Trash2,
   Leaf,
   Search,
+  LogOut,
 } from "lucide-react";
 
 import {
@@ -53,6 +54,10 @@ import {
 } from "./shared/units";
 import SalesSection from "./components/SalesSection";
 import DashboardSection from "./components/DashboardSection";
+import AuthGate, {
+  type AuthActions,
+  type AuthenticatedSession,
+} from "./components/AuthSection";
 
 const menuItems = [
   { label: "Dashboard", icon: LayoutDashboard, available: true },
@@ -533,7 +538,35 @@ const emptyEditForm = {
   carbsGPer100g: "",
   fatGPer100g: "",
 };
-function App() {
+
+/**
+ * Iniciales del negocio para el avatar del menú. Si el nombre viniera vacío
+ * (el backend lo exige al registrar), se mantiene el "VP" histórico.
+ */
+const businessInitials = (name: string): string => {
+  const words = name.trim().split(/\s+/).filter(Boolean);
+
+  if (words.length === 0) return "VP";
+
+  return (
+    words
+      .slice(0, 2)
+      .map((word) => word.charAt(0).toUpperCase())
+      .join("") || "VP"
+  );
+};
+
+type PrivateAppProps = {
+  session: AuthenticatedSession;
+  auth: AuthActions;
+};
+
+/**
+ * Aplicación privada. Solo se monta cuando AuthGate confirmó una sesión con
+ * negocio: por eso `loadData()` y el resto de los endpoints de negocio nunca
+ * corren antes de la verificación de sesión.
+ */
+function PrivateApp({ session, auth }: PrivateAppProps) {
   const [ingredients, setIngredients] = useState<Ingredient[]>([]);
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [loading, setLoading] = useState(true);
@@ -2609,12 +2642,33 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
 
         <div className="sidebar-bottom">
           <div className="user-profile">
-            <div className="user-avatar">VP</div>
+            <div className="user-avatar">
+              {businessInitials(session.business.name)}
+            </div>
             <div className="user-info">
-              <strong>Administrador</strong>
-              <span>Gestión del negocio</span>
+              <strong title={session.business.name}>
+                {session.business.name}
+              </strong>
+              <span title={session.user.email}>{session.user.email}</span>
             </div>
           </div>
+
+          <button
+            type="button"
+            className="sidebar-logout"
+            onClick={auth.logout}
+            disabled={auth.loggingOut}
+            title="Cerrar sesión"
+          >
+            <LogOut size={17} aria-hidden="true" />
+            <span>{auth.loggingOut ? "Cerrando sesión…" : "Cerrar sesión"}</span>
+          </button>
+
+          {auth.logoutError && (
+            <p className="sidebar-logout-error" role="alert">
+              {auth.logoutError}
+            </p>
+          )}
         </div>
       </aside>
 
@@ -5609,6 +5663,19 @@ const handleSavePurchase = async (e: FormEvent<HTMLFormElement>) => {
         </section>
       </main>
     </div>
+  );
+}
+
+/**
+ * Punto de entrada: AuthGate resuelve la sesión antes de montar la aplicación
+ * privada. La pantalla de restablecimiento (`#token=…`) tiene prioridad y
+ * funciona sin sesión iniciada.
+ */
+function App() {
+  return (
+    <AuthGate>
+      {(session, auth) => <PrivateApp session={session} auth={auth} />}
+    </AuthGate>
   );
 }
 

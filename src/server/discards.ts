@@ -5,7 +5,7 @@ import {
 } from "../shared/dates";
 import { multiplyMoney, roundMoney, roundUnitCost } from "../shared/money";
 import { roundQuantity } from "../shared/units";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import { isStockGuardError } from "./stock";
 import type { DiscardWithNamesRow } from "./types";
 
@@ -119,6 +119,10 @@ type ParsedDiscardDetails =
  * vianda no tiene ingrediente y uno de ingrediente no tiene producción: las
  * columnas del tipo que no corresponde llegan en `NULL` en vez de ocultar la
  * fila.
+ *
+ * E8.1.3: cada join exige que la fila relacionada sea del mismo negocio que el
+ * descarte, así una pérdida propia nunca resuelve el nombre de una producción,
+ * receta o ingrediente de otro negocio (el `business_id` del descarte manda).
  */
 const DISCARD_SELECT = `SELECT
     d.id AS id,
@@ -138,9 +142,12 @@ const DISCARD_SELECT = `SELECT
     i.name AS ingredient_name,
     i.unit AS ingredient_unit
   FROM discards AS d
-  LEFT JOIN productions AS p ON p.id = d.production_id
-  LEFT JOIN recipes AS r ON r.id = p.recipe_id
-  LEFT JOIN ingredients AS i ON i.id = d.ingredient_id`;
+  LEFT JOIN productions AS p
+         ON p.id = d.production_id AND p.business_id = d.business_id
+  LEFT JOIN recipes AS r
+         ON r.id = p.recipe_id AND r.business_id = p.business_id
+  LEFT JOIN ingredients AS i
+         ON i.id = d.ingredient_id AND i.business_id = d.business_id`;
 
 /**
  * Descarte de viandas: inserta la pérdida y descuenta las porciones restantes
@@ -151,8 +158,8 @@ const DISCARD_SELECT = `SELECT
  */
 const INSERT_DISCARD = `INSERT INTO discards
       (item_type, production_id, quantity, unit_cost, total_loss,
-       reason, discarded_at, notes)
-    VALUES ('vianda', ?, ?, ?, ?, ?, ?, ?)`;
+       reason, discarded_at, notes, business_id)
+    VALUES ('vianda', ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const DECREMENT_PRODUCTION_STOCK = `UPDATE productions
     SET remaining_portions = CASE
@@ -160,7 +167,7 @@ const DECREMENT_PRODUCTION_STOCK = `UPDATE productions
             THEN ROUND(remaining_portions - ?2, 3)
           ELSE json_extract('not-json', '$')
         END
-  WHERE id = ?1`;
+  WHERE id = ?1 AND business_id = ?3`;
 
 /**
  * Descarte de ingrediente (E5.3): inserta la pérdida con `ingredient_id` y
@@ -171,8 +178,8 @@ const DECREMENT_PRODUCTION_STOCK = `UPDATE productions
  */
 const INSERT_INGREDIENT_DISCARD = `INSERT INTO discards
       (item_type, ingredient_id, lot_id, quantity, unit_cost, total_loss,
-       reason, discarded_at, notes)
-    VALUES ('ingredient', ?, ?, ?, ?, ?, ?, ?, ?)`;
+       reason, discarded_at, notes, business_id)
+    VALUES ('ingredient', ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
 
 const DECREMENT_LOT_STOCK = `UPDATE ingredient_lots
     SET remaining_quantity = CASE
@@ -180,7 +187,7 @@ const DECREMENT_LOT_STOCK = `UPDATE ingredient_lots
             THEN ROUND(remaining_quantity - ?2, 3)
           ELSE json_extract('not-json', '$')
         END
-  WHERE id = ?1 AND ingredient_id = ?3`;
+  WHERE id = ?1 AND ingredient_id = ?3 AND business_id = ?4`;
 
 function toDiscardResponse(row: DiscardWithNamesRow) {
   return {
@@ -295,10 +302,16 @@ function parseDiscardDetails(raw: DiscardBody): ParsedDiscardDetails {
  * `remaining_portions` de la producción elegida, guardando el costo unitario
  * (`cost_per_portion`) y la pérdida total como snapshot. El orden de validación
  * es forma, tipo, id, motivo, fecha, notas, existencia, cantidad y stock.
+ *
+ * E8.1.3: la producción se busca acotada al negocio de la sesión; una producción
+ * de otro negocio responde el mismo `404` que una inexistente, sin revelar que
+ * existe. El `INSERT` guarda el `business_id` del handler y el `UPDATE` de stock
+ * repite la condición de negocio como guarda.
  */
 async function createViandaDiscard(
   env: Env,
-  raw: DiscardBody
+  raw: DiscardBody,
+  businessId: number
 ): Promise<Response> {
   const productionId = Number(raw.productionId);
 
@@ -332,10 +345,11 @@ async function createViandaDiscard(
                 p.recipe_id AS recipe_id,
                 r.name AS recipe_name
            FROM productions AS p
-           JOIN recipes AS r ON r.id = p.recipe_id
-          WHERE p.id = ?`
+           JOIN recipes AS r
+             ON r.id = p.recipe_id AND r.business_id = p.business_id
+          WHERE p.id = ? AND p.business_id = ?`
       )
-      .bind(productionId)
+      .bind(productionId, businessId)
       .first<ProductionForDiscardRow>();
 
     if (!production) {
@@ -382,11 +396,12 @@ async function createViandaDiscard(
           totalLoss,
           reason,
           discardedAt,
-          notes
+          notes,
+          businessId
         ),
       env.viandas_pro_db
         .prepare(DECREMENT_PRODUCTION_STOCK)
-        .bind(productionId, quantity),
+        .bind(productionId, quantity, businessId),
     ];
 
     const saved = await saveDiscardBatch(env, statements);
@@ -431,10 +446,16 @@ async function createViandaDiscard(
  * ingrediente inactivo SÍ se puede descartar: es movimiento histórico de
  * inventario. El orden de validación es ingrediente, lote, pertenencia,
  * cantidad, stock y por último la escritura.
+ *
+ * E8.1.3: ingrediente y lote se buscan acotados al negocio de la sesión (un id
+ * ajeno responde el `404` vigente de inexistente); la pertenencia lote↔ingrediente
+ * se sigue validando sobre filas ya del negocio. El `INSERT` guarda el
+ * `business_id` del handler y el `UPDATE` del lote repite la condición de negocio.
  */
 async function createIngredientDiscard(
   env: Env,
-  raw: DiscardBody
+  raw: DiscardBody,
+  businessId: number
 ): Promise<Response> {
   const ingredientId = Number(raw.ingredientId);
 
@@ -464,8 +485,10 @@ async function createIngredientDiscard(
 
   try {
     const ingredient = await env.viandas_pro_db
-      .prepare("SELECT id, name, unit FROM ingredients WHERE id = ?")
-      .bind(ingredientId)
+      .prepare(
+        "SELECT id, name, unit FROM ingredients WHERE id = ? AND business_id = ?"
+      )
+      .bind(ingredientId, businessId)
       .first<IngredientForDiscardRow>();
 
     if (!ingredient) {
@@ -481,10 +504,11 @@ async function createIngredientDiscard(
                 i.name AS ingredient_name,
                 i.unit AS unit
            FROM ingredient_lots AS l
-           JOIN ingredients AS i ON i.id = l.ingredient_id
-          WHERE l.id = ?`
+           JOIN ingredients AS i
+             ON i.id = l.ingredient_id AND i.business_id = l.business_id
+          WHERE l.id = ? AND l.business_id = ?`
       )
-      .bind(lotId)
+      .bind(lotId, businessId)
       .first<LotForDiscardRow>();
 
     if (!lot) {
@@ -544,11 +568,12 @@ async function createIngredientDiscard(
           totalLoss,
           reason,
           discardedAt,
-          notes
+          notes,
+          businessId
         ),
       env.viandas_pro_db
         .prepare(DECREMENT_LOT_STOCK)
-        .bind(lotId, quantity, ingredientId),
+        .bind(lotId, quantity, ingredientId, businessId),
     ];
 
     const saved = await saveDiscardBatch(env, statements);
@@ -644,7 +669,8 @@ async function saveDiscardBatch(
  */
 async function createDiscard(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
   const data = await readJsonBody(request);
 
@@ -659,18 +685,21 @@ async function createDiscard(
   }
 
   return raw.itemType === "ingredient"
-    ? createIngredientDiscard(env, raw)
-    : createViandaDiscard(env, raw);
+    ? createIngredientDiscard(env, raw, businessId)
+    : createViandaDiscard(env, raw, businessId);
 }
 
 /**
- * Historial de descartes, del más reciente al más antiguo. Filtros opcionales
- * por tipo y por rango de días argentinos (inclusivo). Los valores siempre se
- * pasan como parámetros, nunca interpolados en el SQL.
+ * Historial de descartes del negocio de la sesión, del más reciente al más
+ * antiguo. El `business_id` es la condición base (nunca se lee del cliente) y se
+ * combina con los filtros opcionales por tipo y por rango de días argentinos
+ * (inclusivo). Los valores siempre se pasan como parámetros, nunca interpolados
+ * en el SQL.
  */
 async function listDiscards(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
   const url = new URL(request.url);
   const itemType = url.searchParams.get("itemType");
@@ -694,8 +723,8 @@ async function listDiscards(
     return json({ error: INVALID_DATE_RANGE_MESSAGE }, 400);
   }
 
-  const conditions: string[] = ["1 = 1"];
-  const bindings: string[] = [];
+  const conditions: string[] = ["d.business_id = ?"];
+  const bindings: (string | number)[] = [businessId];
 
   if (itemType !== null) {
     conditions.push("d.item_type = ?");
@@ -750,14 +779,20 @@ async function listDiscards(
  */
 export async function handleDiscards(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method === "POST") {
-    return createDiscard(request, env);
+    return createDiscard(request, env, businessId);
   }
 
   if (request.method === "GET") {
-    return listDiscards(request, env);
+    return listDiscards(request, env, businessId);
   }
 
   return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);

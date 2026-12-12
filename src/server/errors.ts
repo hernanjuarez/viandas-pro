@@ -44,3 +44,12 @@ export function isUniqueConstraintError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /UNIQUE constraint failed/i.test(message);
 }
+
+/**
+ * E8.1.3: una sesión válida sin negocio asociado no puede operar rutas de
+ * negocio. El router corta ese caso con 403 antes de llamar a cualquier
+ * handler; los handlers repiten la guarda como segunda línea defensiva para
+ * que un `businessId` inválido nunca llegue a las consultas.
+ */
+export const NO_BUSINESS_MESSAGE =
+  "Tu cuenta todavía no tiene un negocio asociado.";

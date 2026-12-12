@@ -7,7 +7,7 @@ import {
 import { normalizeIngredientName, validateIngredientName } from "../shared/names";
 import { roundQuantity } from "../shared/units";
 import { inactiveIngredientRecipeMessage } from "./errors";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import type {
   IngredientCostLotRow,
   RecipeIngredientRow,
@@ -154,6 +154,7 @@ function safeRecipeCost(
  */
 async function validateRecipeInput(
   db: D1Database,
+  businessId: number,
   data: RecipeInput | null,
   excludeRecipeId?: number
 ): Promise<RecipeValidationResult> {
@@ -207,8 +208,10 @@ async function validateRecipeInput(
     }
 
     const ingredient = await db
-      .prepare("SELECT id, name, active FROM ingredients WHERE id = ?")
-      .bind(ingredientId)
+      .prepare(
+        "SELECT id, name, active FROM ingredients WHERE id = ? AND business_id = ?"
+      )
+      .bind(ingredientId, businessId)
       .first<{ id: number; name: string; active: number }>();
 
     if (!ingredient) {
@@ -253,11 +256,13 @@ async function validateRecipeInput(
     seenIngredientIds.add(item.ingredientId);
   }
 
-  // Nombre duplicado: se comparan TODAS las recetas, activas o inactivas, para
-  // no reutilizar un nombre que el usuario ya conoce. En edición se excluye la
-  // propia receta.
+  // Nombre duplicado: se comparan TODAS las recetas del negocio, activas o
+  // inactivas, para no reutilizar un nombre que el usuario ya conoce. En edición
+  // se excluye la propia receta. E8.1.3: dos negocios pueden tener la misma
+  // receta; el duplicado se evalúa solo dentro del negocio.
   const recipesResult = await db
-    .prepare("SELECT id, name FROM recipes")
+    .prepare("SELECT id, name FROM recipes WHERE business_id = ?")
+    .bind(businessId)
     .all<{ id: number; name: string }>();
 
   const duplicated = recipesResult.results.some(
@@ -293,24 +298,37 @@ async function validateRecipeInput(
  */
 export async function handleRecipes(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method === "GET") {
     try {
       const [recipesResult, recipeIngredientsResult, lotsResult] =
         await Promise.all([
           env.viandas_pro_db
-            .prepare("SELECT * FROM recipes ORDER BY name ASC")
+            .prepare(
+              "SELECT * FROM recipes WHERE business_id = ? ORDER BY name ASC"
+            )
+            .bind(businessId)
             .all<RecipeRow>(),
           env.viandas_pro_db
-            .prepare("SELECT * FROM recipe_ingredients")
+            .prepare(
+              "SELECT * FROM recipe_ingredients WHERE business_id = ?"
+            )
+            .bind(businessId)
             .all<RecipeIngredientRow>(),
           env.viandas_pro_db
             .prepare(
               `SELECT ingredient_id, remaining_quantity, unit_cost
                  FROM ingredient_lots
-                WHERE remaining_quantity > 0`
+                WHERE business_id = ? AND remaining_quantity > 0`
             )
+            .bind(businessId)
             .all<IngredientCostLotRow>(),
         ]);
 
@@ -369,7 +387,11 @@ export async function handleRecipes(
   if (request.method === "POST") {
     try {
       const data = await readRecipeInput(request);
-      const validation = await validateRecipeInput(env.viandas_pro_db, data);
+      const validation = await validateRecipeInput(
+        env.viandas_pro_db,
+        businessId,
+        data
+      );
 
       if (!validation.ok) {
         return json({ error: validation.error }, validation.status);
@@ -382,11 +404,11 @@ export async function handleRecipes(
       // recomendada por D1 para leer el resultado de una escritura atómica.
       const inserted = await env.viandas_pro_db
         .prepare(
-          `INSERT INTO recipes (name, description, portions)
-           VALUES (?, ?, ?)
+          `INSERT INTO recipes (name, description, portions, business_id)
+           VALUES (?, ?, ?, ?)
            RETURNING id`
         )
-        .bind(name, description, portions)
+        .bind(name, description, portions, businessId)
         .first<{ id: number }>();
 
       if (!inserted) {
@@ -405,21 +427,25 @@ export async function handleRecipes(
             env.viandas_pro_db
               .prepare(
                 `INSERT INTO recipe_ingredients
-                   (recipe_id, ingredient_id, quantity)
-                 VALUES (?, ?, ?)`
+                   (recipe_id, ingredient_id, quantity, business_id)
+                 VALUES (?, ?, ?, ?)`
               )
-              .bind(recipeId, item.ingredientId, item.quantity)
+              .bind(recipeId, item.ingredientId, item.quantity, businessId)
           )
         );
       } catch (error) {
         await env.viandas_pro_db
           .batch([
             env.viandas_pro_db
-              .prepare("DELETE FROM recipe_ingredients WHERE recipe_id = ?")
-              .bind(recipeId),
+              .prepare(
+                "DELETE FROM recipe_ingredients WHERE recipe_id = ? AND business_id = ?"
+              )
+              .bind(recipeId, businessId),
             env.viandas_pro_db
-              .prepare("DELETE FROM recipes WHERE id = ?")
-              .bind(recipeId),
+              .prepare(
+                "DELETE FROM recipes WHERE id = ? AND business_id = ?"
+              )
+              .bind(recipeId, businessId),
           ])
           .catch((cleanupError) => {
             console.error(
@@ -457,8 +483,14 @@ export async function handleRecipes(
 export async function handleRecipe(
   request: Request,
   env: Env,
+  businessId: number,
   recipeId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (!Number.isInteger(recipeId) || recipeId <= 0) {
     return json({ error: INVALID_RECIPE_ID_MESSAGE }, 400);
   }
@@ -466,8 +498,8 @@ export async function handleRecipe(
   if (request.method === "GET") {
     try {
       const recipe = await env.viandas_pro_db
-        .prepare("SELECT * FROM recipes WHERE id = ?")
-        .bind(recipeId)
+        .prepare("SELECT * FROM recipes WHERE id = ? AND business_id = ?")
+        .bind(recipeId, businessId)
         .first<RecipeRow>();
 
       if (!recipe) {
@@ -479,11 +511,12 @@ export async function handleRecipe(
           `SELECT ri.ingredient_id, ri.quantity,
                   i.name AS ingredient_name, i.unit
              FROM recipe_ingredients AS ri
-             JOIN ingredients AS i ON i.id = ri.ingredient_id
-            WHERE ri.recipe_id = ?
+             JOIN ingredients AS i
+               ON i.id = ri.ingredient_id AND i.business_id = ri.business_id
+            WHERE ri.recipe_id = ? AND ri.business_id = ?
             ORDER BY ri.id ASC`
         )
-        .bind(recipeId)
+        .bind(recipeId, businessId)
         .all<RecipeIngredientWithNameRow>();
 
       const rows = ingredientsResult.results;
@@ -497,10 +530,11 @@ export async function handleRecipe(
           .prepare(
             `SELECT ingredient_id, remaining_quantity, unit_cost
                FROM ingredient_lots
-              WHERE remaining_quantity > 0
+              WHERE business_id = ?
+                AND remaining_quantity > 0
                 AND ingredient_id IN (${placeholders})`
           )
-          .bind(...ingredientIds)
+          .bind(businessId, ...ingredientIds)
           .all<IngredientCostLotRow>();
 
         lotRows = lotsResult.results;
@@ -551,8 +585,10 @@ export async function handleRecipe(
       // Se lee el estado actual porque una edición completa sin `active`
       // conserva el estado y la reactivación mínima lo cambia solo a 1.
       const existing = await env.viandas_pro_db
-        .prepare("SELECT id, active FROM recipes WHERE id = ?")
-        .bind(recipeId)
+        .prepare(
+          "SELECT id, active FROM recipes WHERE id = ? AND business_id = ?"
+        )
+        .bind(recipeId, businessId)
         .first<{ id: number; active: number }>();
 
       if (!existing) {
@@ -595,8 +631,10 @@ export async function handleRecipe(
 
       if (isReactivationOnly) {
         await env.viandas_pro_db
-          .prepare("UPDATE recipes SET active = 1 WHERE id = ?")
-          .bind(recipeId)
+          .prepare(
+            "UPDATE recipes SET active = 1 WHERE id = ? AND business_id = ?"
+          )
+          .bind(recipeId, businessId)
           .run();
 
         return json({
@@ -608,6 +646,7 @@ export async function handleRecipe(
 
       const validation = await validateRecipeInput(
         env.viandas_pro_db,
+        businessId,
         data,
         recipeId
       );
@@ -630,20 +669,22 @@ export async function handleRecipe(
           .prepare(
             `UPDATE recipes
                 SET name = ?, description = ?, portions = ?, active = ?
-              WHERE id = ?`
+              WHERE id = ? AND business_id = ?`
           )
-          .bind(name, description, portions, nextActive, recipeId),
+          .bind(name, description, portions, nextActive, recipeId, businessId),
         env.viandas_pro_db
-          .prepare("DELETE FROM recipe_ingredients WHERE recipe_id = ?")
-          .bind(recipeId),
+          .prepare(
+            "DELETE FROM recipe_ingredients WHERE recipe_id = ? AND business_id = ?"
+          )
+          .bind(recipeId, businessId),
         ...items.map((item) =>
           env.viandas_pro_db
             .prepare(
               `INSERT INTO recipe_ingredients
-                 (recipe_id, ingredient_id, quantity)
-               VALUES (?, ?, ?)`
+                 (recipe_id, ingredient_id, quantity, business_id)
+               VALUES (?, ?, ?, ?)`
             )
-            .bind(recipeId, item.ingredientId, item.quantity)
+            .bind(recipeId, item.ingredientId, item.quantity, businessId)
         ),
       ]);
 
@@ -660,8 +701,8 @@ export async function handleRecipe(
   if (request.method === "DELETE") {
     try {
       const existing = await env.viandas_pro_db
-        .prepare("SELECT id FROM recipes WHERE id = ?")
-        .bind(recipeId)
+        .prepare("SELECT id FROM recipes WHERE id = ? AND business_id = ?")
+        .bind(recipeId, businessId)
         .first<{ id: number }>();
 
       if (!existing) {
@@ -671,8 +712,10 @@ export async function handleRecipe(
       // Baja SIEMPRE lógica (§3.7): las recetas conservan historial de
       // producción y ventas. Idempotente: si ya estaba inactiva, no cambia nada.
       await env.viandas_pro_db
-        .prepare("UPDATE recipes SET active = 0 WHERE id = ?")
-        .bind(recipeId)
+        .prepare(
+          "UPDATE recipes SET active = 0 WHERE id = ? AND business_id = ?"
+        )
+        .bind(recipeId, businessId)
         .run();
 
       return json({

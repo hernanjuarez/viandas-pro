@@ -8,7 +8,7 @@ import {
 } from "../shared/dates";
 import { multiplyMoney, roundMoney, sumMoney } from "../shared/money";
 import { roundQuantity } from "../shared/units";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 
 /**
  * Dashboard (E7.1): métricas históricas del período y métricas actuales de
@@ -204,8 +204,14 @@ function availableStockOf(
  */
 export async function handleDashboard(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method !== "GET") {
     return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);
   }
@@ -241,10 +247,11 @@ export async function handleDashboard(
                 total_amount AS total_amount,
                 total_cost AS total_cost
            FROM sales
-          WHERE sold_at >= ? AND sold_at < ?
+          WHERE business_id = ?
+            AND sold_at >= ? AND sold_at < ?
           ORDER BY sold_at ASC, id ASC`
       )
-      .bind(start, end)
+      .bind(businessId, start, end)
       .all<SaleSummaryRow>();
 
     // 2. Unidades vendidas y costo por receta, reconstruidos desde componentes.
@@ -255,14 +262,19 @@ export async function handleDashboard(
                 SUM(c.quantity * sl.quantity) AS units_sold,
                 SUM(c.total_cost) AS total_cost
            FROM sale_line_components AS c
-           JOIN sale_lines AS sl ON sl.id = c.sale_line_id
-           JOIN sales AS s ON s.id = sl.sale_id
-           JOIN productions AS p ON p.id = c.production_id
-           JOIN recipes AS r ON r.id = p.recipe_id
-          WHERE s.sold_at >= ? AND s.sold_at < ?
+           JOIN sale_lines AS sl
+             ON sl.id = c.sale_line_id AND sl.business_id = c.business_id
+           JOIN sales AS s
+             ON s.id = sl.sale_id AND s.business_id = sl.business_id
+           JOIN productions AS p
+             ON p.id = c.production_id AND p.business_id = c.business_id
+           JOIN recipes AS r
+             ON r.id = p.recipe_id AND r.business_id = p.business_id
+          WHERE c.business_id = ?
+            AND s.sold_at >= ? AND s.sold_at < ?
           GROUP BY p.recipe_id, r.name`
       )
-      .bind(start, end)
+      .bind(businessId, start, end)
       .all<VarietyAggregateRow>();
 
     // 3. Producción del período por snapshot.
@@ -272,9 +284,10 @@ export async function handleDashboard(
                 COALESCE(SUM(portions), 0) AS portions,
                 COALESCE(SUM(total_cost), 0) AS total_cost
            FROM productions
-          WHERE produced_at >= ? AND produced_at < ?`
+          WHERE business_id = ?
+            AND produced_at >= ? AND produced_at < ?`
       )
-      .bind(start, end)
+      .bind(businessId, start, end)
       .first<ProductionAggregateRow>();
 
     // 4. Descartes del período por snapshot, separados por tipo de pérdida.
@@ -286,9 +299,10 @@ export async function handleDashboard(
                 COALESCE(SUM(CASE WHEN item_type = 'ingredient' THEN total_loss ELSE 0 END), 0) AS ingredient_loss,
                 COALESCE(SUM(CASE WHEN item_type = 'vianda' THEN quantity ELSE 0 END), 0) AS discarded_viandas
            FROM discards
-          WHERE discarded_at >= ? AND discarded_at < ?`
+          WHERE business_id = ?
+            AND discarded_at >= ? AND discarded_at < ?`
       )
-      .bind(start, end)
+      .bind(businessId, start, end)
       .first<DiscardAggregateRow>();
 
     // 5. Compras del período: `purchase_date` es una fecha local `YYYY-MM-DD`,
@@ -297,9 +311,10 @@ export async function handleDashboard(
       .prepare(
         `SELECT quantity AS quantity, unit_cost AS unit_cost
            FROM ingredient_lots
-          WHERE purchase_date >= ? AND purchase_date <= ?`
+          WHERE business_id = ?
+            AND purchase_date >= ? AND purchase_date <= ?`
       )
-      .bind(period.from, period.to)
+      .bind(businessId, period.from, period.to)
       .all<PurchaseLotRow>();
 
     // 6. Producciones con stock remanente: stock vendible y alertas de viandas.
@@ -314,10 +329,13 @@ export async function handleDashboard(
                 p.cost_per_portion AS cost_per_portion,
                 p.expiration_date AS expiration_date
            FROM productions AS p
-           JOIN recipes AS r ON r.id = p.recipe_id
-          WHERE p.remaining_portions > 0
+           JOIN recipes AS r
+             ON r.id = p.recipe_id AND r.business_id = p.business_id
+          WHERE p.business_id = ?
+            AND p.remaining_portions > 0
           ORDER BY p.expiration_date ASC, p.id ASC`
       )
+      .bind(businessId)
       .all<ProductionStockRow>();
 
     // 7. Ingredientes: stock bajo (solo activos) y valor de inventario (todos).
@@ -328,8 +346,10 @@ export async function handleDashboard(
                 unit AS unit,
                 min_stock AS min_stock,
                 active AS active
-           FROM ingredients`
+           FROM ingredients
+          WHERE business_id = ?`
       )
+      .bind(businessId)
       .all<IngredientBasicRow>();
 
     // 8. Lotes: valor de inventario (incluye vencidos), stock bajo y por vencer.
@@ -340,13 +360,16 @@ export async function handleDashboard(
                 remaining_quantity AS remaining_quantity,
                 unit_cost AS unit_cost,
                 expiration_date AS expiration_date
-           FROM ingredient_lots`
+           FROM ingredient_lots
+          WHERE business_id = ?`
       )
+      .bind(businessId)
       .all<LotBasicRow>();
 
     // 9. Conteo de recetas (los ingredientes salen del listado anterior).
     const recipesCountRow = await db
-      .prepare("SELECT COUNT(*) AS total FROM recipes")
+      .prepare("SELECT COUNT(*) AS total FROM recipes WHERE business_id = ?")
+      .bind(businessId)
       .first<{ total: number }>();
 
     // --- Ventas del período (snapshots) -------------------------------------

@@ -1,5 +1,5 @@
 import { roundMoney } from "../shared/money";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import type { PurchaseRow } from "./types";
 
 /**
@@ -19,6 +19,11 @@ function isMissingActiveColumnError(error: unknown): boolean {
  * (0005 pendiente) se selecciona la constante 1: antes de la baja lógica todos
  * los ingredientes eran activos, así que el contrato no cambia y no se
  * inventan datos.
+ *
+ * E8.1.3: el historial se limita al negocio de la sesión. Se filtra la raíz
+ * (`ingredient_lots.business_id`) y el JOIN exige que el ingrediente sea del
+ * mismo negocio que el lote, así una fila hija nunca expone un ingrediente
+ * ajeno (defensa aunque la FK sea simple).
  */
 function buildPurchasesQuery(includeActiveColumn: boolean): string {
   const activeColumn = includeActiveColumn
@@ -38,14 +43,22 @@ function buildPurchasesQuery(includeActiveColumn: boolean): string {
               l.expiration_date AS expiration_date,
               ${activeColumn}
             FROM ingredient_lots AS l
-            JOIN ingredients AS i ON i.id = l.ingredient_id`;
+            JOIN ingredients AS i
+              ON i.id = l.ingredient_id AND i.business_id = l.business_id
+            WHERE l.business_id = ?`;
 }
 
 export async function handlePurchases(
   request: Request,
   env: Env,
+  businessId: number,
   url: URL
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   // RUTA DE COMPRAS (historial)
   // Todo el historial de compras vive en `ingredient_lots`: cada compra es un
   // lote. No hay tabla de compras ni columna con el importe exacto, así que no
@@ -73,12 +86,14 @@ export async function handlePurchases(
 
         const statement =
           ingredientFilter === null
-            ? env.viandas_pro_db.prepare(`${baseQuery} ${orderClause}`)
+            ? env.viandas_pro_db
+                .prepare(`${baseQuery} ${orderClause}`)
+                .bind(businessId)
             : env.viandas_pro_db
                 .prepare(
-                  `${baseQuery} WHERE l.ingredient_id = ? ${orderClause}`
+                  `${baseQuery} AND l.ingredient_id = ? ${orderClause}`
                 )
-                .bind(ingredientFilter);
+                .bind(businessId, ingredientFilter);
 
         return statement.all<PurchaseRow>();
       };

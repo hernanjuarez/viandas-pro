@@ -9,17 +9,23 @@ import {
   NUTRITION_REQUIRED_MESSAGE,
   isUniqueConstraintError,
 } from "./errors";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import { listIngredientsWithLots } from "./ingredients-data";
 
 export async function handleIngredients(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
     // RUTA DE INGREDIENTES
       if (request.method === "GET") {
         try {
-          return json(await listIngredientsWithLots(env.viandas_pro_db));
+          return json(await listIngredientsWithLots(env.viandas_pro_db, businessId));
         } catch (error) {
           console.error("Error al consultar ingredientes:", error);
           return json(
@@ -94,11 +100,14 @@ export async function handleIngredients(
             }
 
             // N3: la existencia se valida primero (mismo 404 que antes) y
-            // después el estado. Un ingrediente dado de baja conserva su
-            // historial, pero no admite compras nuevas hasta reactivarse.
+            // después el estado. E8.1.3: la pertenencia al negocio se funde con
+            // la existencia — un ingrediente de otro negocio es inexistente
+            // (404), no inactivo (409) — y nunca se le crea un lote.
             const existingIngredient = await env.viandas_pro_db
-              .prepare("SELECT id, active FROM ingredients WHERE id = ?")
-              .bind(ingredientId)
+              .prepare(
+                "SELECT id, active FROM ingredients WHERE id = ? AND business_id = ?"
+              )
+              .bind(ingredientId, businessId)
               .first<{ id: number; active: number }>();
 
             if (!existingIngredient) {
@@ -168,10 +177,13 @@ export async function handleIngredients(
 
             // La consulta previa es la UX; el índice único es la garantía.
             // No se filtra por `active`: un ingrediente desactivado sigue
-            // reservando su nombre para evitar confusiones.
+            // reservando su nombre para evitar confusiones. E8.1.3: la
+            // duplicidad es por negocio (0007 crea los únicos compuestos).
             const duplicated = await env.viandas_pro_db
-              .prepare("SELECT id FROM ingredients WHERE name_key = ?")
-              .bind(nameResult.nameKey)
+              .prepare(
+                "SELECT id FROM ingredients WHERE name_key = ? AND business_id = ?"
+              )
+              .bind(nameResult.nameKey, businessId)
               .first();
 
             if (duplicated) {
@@ -215,16 +227,16 @@ export async function handleIngredients(
             // y transacción, pero `last_insert_rowid()` cambia con cada INSERT:
             // tras el statement 2 ya apunta al lote, no al ingrediente. Por eso
             // los statements 2 y 3 resuelven el id con una subconsulta a la fila
-            // recién insertada por su clave única `name_key` (única e insertada
-            // en este mismo batch), sin depender de estado implícito de la
-            // conexión.
+            // recién insertada por su clave `name_key` (única POR NEGOCIO desde
+            // 0007), acotando también por `business_id` para no resolver por
+            // error el ingrediente homónimo de otro negocio.
             try {
               const batchResults = await env.viandas_pro_db.batch([
                 env.viandas_pro_db
                   .prepare(
                     `INSERT INTO ingredients
-                     (name, name_key, category, unit, min_stock, grams_per_unit, grams_per_ml)
-                     VALUES (?, ?, ?, ?, ?, ?, ?)`
+                     (name, name_key, category, unit, min_stock, grams_per_unit, grams_per_ml, business_id)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
                   )
                   .bind(
                     nameResult.name,
@@ -233,16 +245,19 @@ export async function handleIngredients(
                     unit,
                     minStock,
                     gramsPerUnit,
-                    gramsPerMl
+                    gramsPerMl,
+                    businessId
                   ),
                 env.viandas_pro_db
                   .prepare(
                     `INSERT INTO ingredient_lots
-                     (ingredient_id, quantity, remaining_quantity, unit_cost, supplier, purchase_date, expiration_date)
-                     VALUES ((SELECT id FROM ingredients WHERE name_key = ?), ?, ?, ?, ?, ?, ?)`
+                     (ingredient_id, business_id, quantity, remaining_quantity, unit_cost, supplier, purchase_date, expiration_date)
+                     VALUES ((SELECT id FROM ingredients WHERE name_key = ? AND business_id = ?), ?, ?, ?, ?, ?, ?, ?)`
                   )
                   .bind(
                     nameResult.nameKey,
+                    businessId, // Subselect: business_id del ingrediente.
+                    businessId, // Columna: business_id del lote.
                     lotQuantity,
                     lotQuantity,
                     roundUnitCost(lotTotalCost / lotQuantity),
@@ -253,11 +268,13 @@ export async function handleIngredients(
                 env.viandas_pro_db
                   .prepare(
                     `INSERT INTO ingredient_nutrition
-                     (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
-                     VALUES ((SELECT id FROM ingredients WHERE name_key = ?), ?, ?, ?, ?)`
+                     (ingredient_id, business_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+                     VALUES ((SELECT id FROM ingredients WHERE name_key = ? AND business_id = ?), ?, ?, ?, ?, ?)`
                   )
                   .bind(
                     nameResult.nameKey,
+                    businessId, // Subselect: business_id del ingrediente.
+                    businessId, // Columna: business_id de la nutrición.
                     nutrition.kcalPer100g,
                     nutrition.proteinGPer100g,
                     nutrition.carbsGPer100g,
@@ -286,11 +303,12 @@ export async function handleIngredients(
             await env.viandas_pro_db
               .prepare(
                 `INSERT INTO ingredient_lots
-                 (ingredient_id, quantity, remaining_quantity, unit_cost, supplier, purchase_date, expiration_date)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)`
+                 (ingredient_id, business_id, quantity, remaining_quantity, unit_cost, supplier, purchase_date, expiration_date)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
               )
               .bind(
                 ingredientId,
+                businessId,
                 lotQuantity,
                 lotQuantity,
                 roundUnitCost(lotTotalCost / lotQuantity),

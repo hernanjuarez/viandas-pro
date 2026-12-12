@@ -227,3 +227,56 @@ export type SaleLineComponentWithRecipeRow = SaleLineComponentRow & {
   recipe_id: number;
   recipe_name: string;
 };
+
+/**
+ * Fila de `users` (identidad, migración 0007). `password_hash`/`password_salt`
+ * son base64 de PBKDF2; nunca se devuelven al cliente. La unicidad del email la
+ * garantiza el índice sobre `lower(trim(email))`.
+ */
+export type UserRow = {
+  id: number;
+  email: string;
+  password_hash: string;
+  password_salt: string;
+  created_at: string;
+  last_login_at: string | null;
+};
+
+/**
+ * Fila de `businesses` (tenant, migración 0007). `owner_user_id` es `null` para
+ * el negocio legacy sin dueño; la adopción se decide en una etapa posterior.
+ */
+export type BusinessRow = {
+  id: number;
+  owner_user_id: number | null;
+  name: string;
+  created_at: string;
+};
+
+/**
+ * Fila de `sessions` (migración 0007). Solo se persiste el hash del token
+ * (`token_hash`), nunca el token en claro. `revoked_at` marca el cierre de
+ * sesión; `expires_at` se compara con el `now` en UTC.
+ */
+export type SessionRow = {
+  id: number;
+  user_id: number;
+  token_hash: string;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+};
+
+/**
+ * Fila de `password_resets` (migración 0007). Igual que las sesiones, solo se
+ * guarda el hash del token. `used_at` marca el enlace consumido y `expires_at`
+ * su vencimiento (1 hora).
+ */
+export type PasswordResetRow = {
+  id: number;
+  user_id: number;
+  token_hash: string;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+};

@@ -11,14 +11,20 @@ import {
   UNIT_CHANGE_RECIPES_MESSAGE,
   isUniqueConstraintError,
 } from "./errors";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import { parseOptionalPositiveNumber } from "./validation";
 
 export async function handleIngredient(
   request: Request,
   env: Env,
+  businessId: number,
   ingredientId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
       if (!Number.isInteger(ingredientId) || ingredientId <= 0) {
         return json({ error: "ID de ingrediente inválido." }, 400);
       }
@@ -28,12 +34,13 @@ export async function handleIngredient(
           // 1. Existencia: se leen la unidad, la categoría y el estado actuales
           // porque la unidad es inmutable cuando ya hay compras o recetas, la
           // categoría se conserva si el cliente no la manda y el estado solo se
-          // reactiva explícitamente.
+          // reactiva explícitamente. E8.1.3: la búsqueda ya está scopeada por
+          // negocio, así que un ingrediente ajeno se comporta como inexistente.
           const existing = await env.viandas_pro_db
             .prepare(
-              "SELECT id, category, unit, active FROM ingredients WHERE id = ?"
+              "SELECT id, category, unit, active FROM ingredients WHERE id = ? AND business_id = ?"
             )
-            .bind(ingredientId)
+            .bind(ingredientId, businessId)
             .first<{
               id: number;
               category: string;
@@ -83,8 +90,10 @@ export async function handleIngredient(
 
           if (isReactivationOnly) {
             await env.viandas_pro_db
-              .prepare("UPDATE ingredients SET active = 1 WHERE id = ?")
-              .bind(ingredientId)
+              .prepare(
+                "UPDATE ingredients SET active = 1 WHERE id = ? AND business_id = ?"
+              )
+              .bind(ingredientId, businessId)
               .run();
 
             return json({
@@ -104,9 +113,12 @@ export async function handleIngredient(
 
           // 3. Duplicado: se excluye el propio ingrediente. No se filtra por
           // `active`: un ingrediente desactivado sigue reservando su nombre.
+          // E8.1.3: el nombre es único por negocio, no global.
           const duplicated = await env.viandas_pro_db
-            .prepare("SELECT id FROM ingredients WHERE name_key = ? AND id <> ?")
-            .bind(nameResult.nameKey, ingredientId)
+            .prepare(
+              "SELECT id FROM ingredients WHERE name_key = ? AND id <> ? AND business_id = ?"
+            )
+            .bind(nameResult.nameKey, ingredientId, businessId)
             .first();
 
           if (duplicated) {
@@ -132,10 +144,10 @@ export async function handleIngredient(
           const references = await env.viandas_pro_db
             .prepare(
               `SELECT
-                 (SELECT COUNT(*) FROM ingredient_lots WHERE ingredient_id = ?) AS lots,
-                 (SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ?) AS recipes`
+                 (SELECT COUNT(*) FROM ingredient_lots WHERE ingredient_id = ? AND business_id = ?) AS lots,
+                 (SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ? AND business_id = ?) AS recipes`
             )
-            .bind(ingredientId, ingredientId)
+            .bind(ingredientId, businessId, ingredientId, businessId)
             .first<{ lots: number; recipes: number }>();
 
           if (unit !== existing.unit) {
@@ -227,7 +239,7 @@ export async function handleIngredient(
                 .prepare(
                   `UPDATE ingredients
                    SET name = ?, name_key = ?, category = ?, unit = ?, min_stock = ?, grams_per_unit = ?, grams_per_ml = ?, active = ?
-                   WHERE id = ?`
+                   WHERE id = ? AND business_id = ?`
                 )
                 .bind(
                   nameResult.name,
@@ -238,14 +250,16 @@ export async function handleIngredient(
                   gramsPerUnitResult.value,
                   gramsPerMlResult.value,
                   nextActive,
-                  ingredientId
+                  ingredientId,
+                  businessId
                 ),
               env.viandas_pro_db
                 .prepare(
                   `INSERT INTO ingredient_nutrition
-                   (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
-                   VALUES (?, ?, ?, ?, ?)
+                   (ingredient_id, business_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+                   VALUES (?, ?, ?, ?, ?, ?)
                    ON CONFLICT(ingredient_id) DO UPDATE SET
+                     business_id = excluded.business_id,
                      kcal_per_100g = excluded.kcal_per_100g,
                      protein_g_per_100g = excluded.protein_g_per_100g,
                      carbs_g_per_100g = excluded.carbs_g_per_100g,
@@ -254,6 +268,7 @@ export async function handleIngredient(
                 )
                 .bind(
                   ingredientId,
+                  businessId,
                   nutrition.kcalPer100g,
                   nutrition.proteinGPer100g,
                   nutrition.carbsGPer100g,
@@ -287,8 +302,10 @@ export async function handleIngredient(
       if (request.method === "DELETE") {
         try {
           const existing = await env.viandas_pro_db
-            .prepare("SELECT id FROM ingredients WHERE id = ?")
-            .bind(ingredientId)
+            .prepare(
+              "SELECT id FROM ingredients WHERE id = ? AND business_id = ?"
+            )
+            .bind(ingredientId, businessId)
             .first<{ id: number }>();
 
           if (!existing) {
@@ -299,15 +316,26 @@ export async function handleIngredient(
           // ON DELETE CASCADE, así que borrar el ingrediente sin mirar antes
           // eliminaría sus compras en silencio. Las otras tres tablas no
           // cascadean, pero también son historial que no se puede perder (§3.7).
+          // E8.1.3: cada conteo se limita al negocio; el ingrediente ya está
+          // scopeado, así que un historial ajeno no bloquea ni habilita la baja.
           const references = await env.viandas_pro_db
             .prepare(
               `SELECT
-                 (SELECT COUNT(*) FROM ingredient_lots WHERE ingredient_id = ?) AS lots,
-                 (SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ?) AS recipes,
-                 (SELECT COUNT(*) FROM production_items WHERE ingredient_id = ?) AS productions,
-                 (SELECT COUNT(*) FROM discards WHERE ingredient_id = ?) AS discards`
+                 (SELECT COUNT(*) FROM ingredient_lots WHERE ingredient_id = ? AND business_id = ?) AS lots,
+                 (SELECT COUNT(*) FROM recipe_ingredients WHERE ingredient_id = ? AND business_id = ?) AS recipes,
+                 (SELECT COUNT(*) FROM production_items WHERE ingredient_id = ? AND business_id = ?) AS productions,
+                 (SELECT COUNT(*) FROM discards WHERE ingredient_id = ? AND business_id = ?) AS discards`
             )
-            .bind(ingredientId, ingredientId, ingredientId, ingredientId)
+            .bind(
+              ingredientId,
+              businessId,
+              ingredientId,
+              businessId,
+              ingredientId,
+              businessId,
+              ingredientId,
+              businessId
+            )
             .first<{
               lots: number;
               recipes: number;
@@ -328,12 +356,14 @@ export async function handleIngredient(
             await env.viandas_pro_db.batch([
               env.viandas_pro_db
                 .prepare(
-                  "DELETE FROM ingredient_nutrition WHERE ingredient_id = ?"
+                  "DELETE FROM ingredient_nutrition WHERE ingredient_id = ? AND business_id = ?"
                 )
-                .bind(ingredientId),
+                .bind(ingredientId, businessId),
               env.viandas_pro_db
-                .prepare("DELETE FROM ingredients WHERE id = ?")
-                .bind(ingredientId),
+                .prepare(
+                  "DELETE FROM ingredients WHERE id = ? AND business_id = ?"
+                )
+                .bind(ingredientId, businessId),
             ]);
 
             return json({
@@ -347,8 +377,10 @@ export async function handleIngredient(
           // producciones ni descartes. Es idempotente: si ya estaba inactivo,
           // el UPDATE no cambia nada y la respuesta es la misma.
           await env.viandas_pro_db
-            .prepare("UPDATE ingredients SET active = 0 WHERE id = ?")
-            .bind(ingredientId)
+            .prepare(
+              "UPDATE ingredients SET active = 0 WHERE id = ? AND business_id = ?"
+            )
+            .bind(ingredientId, businessId)
             .run();
 
           return json({

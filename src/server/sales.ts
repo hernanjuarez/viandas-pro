@@ -11,7 +11,7 @@ import {
   type FifoStockEntry,
 } from "../shared/fifo";
 import { multiplyMoney, roundMoney, sumMoney } from "../shared/money";
-import { json } from "./http";
+import { json, rejectInvalidBusiness } from "./http";
 import { isStockGuardError } from "./stock";
 import type {
   SaleLineComponentWithRecipeRow,
@@ -152,8 +152,8 @@ type SaleLinePlan = {
 
 const INSERT_SALE = `INSERT INTO sales
       (sold_at, customer_name, payment_method, channel, notes,
-       total_amount, total_cost)
-    VALUES (?, ?, ?, ?, ?, ?, ?)
+       total_amount, total_cost, business_id)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     RETURNING id`;
 
 /**
@@ -162,8 +162,8 @@ const INSERT_SALE = `INSERT INTO sales
  * fila más alta de la tabla. Mismo criterio que `NEW_PRODUCTION_ID` (E4.2).
  */
 const INSERT_SALE_LINE = `INSERT INTO sale_lines
-      (sale_id, kind, description, quantity, unit_price, total_price, total_cost)
-    VALUES ((SELECT MAX(id) FROM sales), ?, ?, ?, ?, ?, ?)
+      (sale_id, kind, description, quantity, unit_price, total_price, total_cost, business_id)
+    VALUES ((SELECT MAX(id) FROM sales), ?, ?, ?, ?, ?, ?, ?)
     RETURNING id`;
 
 /**
@@ -171,8 +171,8 @@ const INSERT_SALE_LINE = `INSERT INTO sale_lines
  * insertó en el mismo batch y es la última fila de la tabla en ese momento.
  */
 const INSERT_SALE_LINE_COMPONENT = `INSERT INTO sale_line_components
-      (sale_line_id, production_id, quantity, unit_cost, total_cost)
-    VALUES ((SELECT MAX(id) FROM sale_lines), ?, ?, ?, ?)`;
+      (sale_line_id, production_id, quantity, unit_cost, total_cost, business_id)
+    VALUES ((SELECT MAX(id) FROM sale_lines), ?, ?, ?, ?, ?)`;
 
 /**
  * Respaldo intra-batch del id de la venta: se lee la fila ya escrita dentro de
@@ -193,7 +193,7 @@ const DECREMENT_PRODUCTION_STOCK = `UPDATE productions
             THEN ROUND(remaining_portions - ?2, 3)
           ELSE json_extract('not-json', '$')
         END
-  WHERE id = ?1`;
+  WHERE id = ?1 AND business_id = ?3`;
 
 const SALE_LIST_SELECT = `SELECT
     s.id AS id,
@@ -205,7 +205,9 @@ const SALE_LIST_SELECT = `SELECT
     s.total_amount AS total_amount,
     s.total_cost AS total_cost,
     s.created_at AS created_at,
-    (SELECT COUNT(*) FROM sale_lines AS sl WHERE sl.sale_id = s.id) AS lines_count
+    (SELECT COUNT(*)
+       FROM sale_lines AS sl
+      WHERE sl.sale_id = s.id AND sl.business_id = s.business_id) AS lines_count
   FROM sales AS s`;
 
 /**
@@ -747,7 +749,8 @@ function planSaleLines(
  */
 async function createSale(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
   const data = await readSaleBody(request);
   const parsed = parseSaleRequest(data);
@@ -777,8 +780,11 @@ async function createSale(
     const placeholders = recipeIds.map(() => "?").join(", ");
 
     const recipesResult = await env.viandas_pro_db
-      .prepare(`SELECT id, name FROM recipes WHERE id IN (${placeholders})`)
-      .bind(...recipeIds)
+      .prepare(
+        `SELECT id, name FROM recipes
+          WHERE business_id = ? AND id IN (${placeholders})`
+      )
+      .bind(businessId, ...recipeIds)
       .all<{ id: number; name: string }>();
 
     const recipeNames = new Map(
@@ -805,12 +811,13 @@ async function createSale(
                 p.produced_at AS produced_at,
                 p.expiration_date AS expiration_date
            FROM productions AS p
-          WHERE p.remaining_portions > 0
+          WHERE p.business_id = ?
+            AND p.remaining_portions > 0
             AND p.expiration_date >= ?
             AND p.recipe_id IN (${placeholders})
           ORDER BY p.produced_at ASC, p.id ASC`
       )
-      .bind(today, ...recipeIds)
+      .bind(businessId, today, ...recipeIds)
       .all<ProductionForSaleRow>();
 
     const entriesByRecipe = new Map<number, FifoStockEntry[]>();
@@ -854,7 +861,8 @@ async function createSale(
           input.channel,
           input.notes,
           totalAmount,
-          totalCost
+          totalCost,
+          businessId
         ),
     ];
     const lineStatementIndexes: number[] = [];
@@ -872,7 +880,8 @@ async function createSale(
             plan.quantity,
             plan.unitPrice,
             plan.totalPrice,
-            plan.totalCost
+            plan.totalCost,
+            businessId
           )
       );
 
@@ -884,7 +893,8 @@ async function createSale(
               component.productionId,
               component.quantity,
               component.unitCost,
-              component.totalCost
+              component.totalCost,
+              businessId
             )
         );
       }
@@ -897,7 +907,7 @@ async function createSale(
       statements.push(
         env.viandas_pro_db
           .prepare(DECREMENT_PRODUCTION_STOCK)
-          .bind(productionId, quantity)
+          .bind(productionId, quantity, businessId)
       );
     }
 
@@ -978,7 +988,8 @@ async function createSale(
  */
 async function listSales(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
   const url = new URL(request.url);
   const from = url.searchParams.get("from");
@@ -996,8 +1007,10 @@ async function listSales(
     return json({ error: INVALID_DATE_RANGE_MESSAGE }, 400);
   }
 
-  const conditions: string[] = [];
-  const bindings: string[] = [];
+  // El negocio es la condición base del listado; los filtros de fecha se suman
+  // después en el mismo orden en que se bindean.
+  const conditions: string[] = ["s.business_id = ?"];
+  const bindings: Array<string | number> = [businessId];
 
   if (from !== null) {
     // Medianoche argentina del día "desde", como instante UTC.
@@ -1023,7 +1036,7 @@ async function listSales(
     bindings.push(end);
   }
 
-  const where = conditions.length > 0 ? ` WHERE ${conditions.join(" AND ")}` : "";
+  const where = ` WHERE ${conditions.join(" AND ")}`;
 
   try {
     const { results } = await env.viandas_pro_db
@@ -1057,11 +1070,15 @@ async function listSales(
  * la producción, así que una venta histórica sigue mostrando el nombre aunque la
  * receta se haya dado de baja.
  */
-async function getSale(env: Env, saleId: number): Promise<Response> {
+async function getSale(
+  env: Env,
+  businessId: number,
+  saleId: number
+): Promise<Response> {
   try {
     const sale = await env.viandas_pro_db
-      .prepare("SELECT * FROM sales WHERE id = ?")
-      .bind(saleId)
+      .prepare("SELECT * FROM sales WHERE id = ? AND business_id = ?")
+      .bind(saleId, businessId)
       .first<SaleRow>();
 
     if (!sale) {
@@ -1069,8 +1086,10 @@ async function getSale(env: Env, saleId: number): Promise<Response> {
     }
 
     const linesResult = await env.viandas_pro_db
-      .prepare("SELECT * FROM sale_lines WHERE sale_id = ? ORDER BY id ASC")
-      .bind(saleId)
+      .prepare(
+        "SELECT * FROM sale_lines WHERE sale_id = ? AND business_id = ? ORDER BY id ASC"
+      )
+      .bind(saleId, businessId)
       .all<SaleLineRow>();
 
     const lines = linesResult.results;
@@ -1089,12 +1108,15 @@ async function getSale(env: Env, saleId: number): Promise<Response> {
                   p.recipe_id AS recipe_id,
                   r.name AS recipe_name
              FROM sale_line_components AS c
-             JOIN productions AS p ON p.id = c.production_id
-             JOIN recipes AS r ON r.id = p.recipe_id
-            WHERE c.sale_line_id IN (${placeholders})
+             JOIN productions AS p
+               ON p.id = c.production_id AND p.business_id = c.business_id
+             JOIN recipes AS r
+               ON r.id = p.recipe_id AND r.business_id = p.business_id
+            WHERE c.business_id = ?
+              AND c.sale_line_id IN (${placeholders})
             ORDER BY c.sale_line_id ASC, c.id ASC`
         )
-        .bind(...lines.map((line) => line.id))
+        .bind(businessId, ...lines.map((line) => line.id))
         .all<SaleLineComponentWithRecipeRow>();
 
       for (const component of componentsResult.results) {
@@ -1145,14 +1167,20 @@ async function getSale(env: Env, saleId: number): Promise<Response> {
  */
 export async function handleSales(
   request: Request,
-  env: Env
+  env: Env,
+  businessId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method === "POST") {
-    return createSale(request, env);
+    return createSale(request, env, businessId);
   }
 
   if (request.method === "GET") {
-    return listSales(request, env);
+    return listSales(request, env, businessId);
   }
 
   return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);
@@ -1165,11 +1193,17 @@ export async function handleSales(
 export async function handleSale(
   request: Request,
   env: Env,
+  businessId: number,
   saleId: number
 ): Promise<Response> {
+  const invalidBusiness = rejectInvalidBusiness(businessId);
+  if (invalidBusiness) {
+    return invalidBusiness;
+  }
+
   if (request.method !== "GET") {
     return json({ error: METHOD_NOT_ALLOWED_MESSAGE }, 405);
   }
 
-  return getSale(env, saleId);
+  return getSale(env, businessId, saleId);
 }

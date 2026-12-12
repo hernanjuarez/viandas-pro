@@ -1689,3 +1689,268 @@ button:disabled {
   }
 }
 
+/* =================================
+   AUTH (E8.1.4)
+================================= */
+
+.auth-screen {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 20px;
+  background:
+    radial-gradient(circle at 15% 15%, rgba(46, 118, 82, 0.16), transparent 45%),
+    radial-gradient(circle at 85% 85%, rgba(46, 118, 82, 0.12), transparent 45%),
+    var(--color-background);
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 440px;
+  background: #ffffff;
+  border: 1px solid var(--color-border);
+  border-radius: 18px;
+  padding: 32px;
+  box-shadow: 0 20px 55px rgba(25, 69, 48, 0.12);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 26px;
+}
+
+.auth-brand .brand-icon {
+  flex-shrink: 0;
+}
+
+.auth-brand h1 {
+  margin: 0 0 3px;
+  color: #24352b;
+  font-size: 19px;
+  font-weight: 800;
+}
+
+.auth-brand span {
+  color: var(--color-muted);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 1.2px;
+}
+
+.auth-card h2 {
+  margin: 0 0 8px;
+  color: #24352b;
+  font-size: 22px;
+  letter-spacing: -0.4px;
+}
+
+.auth-intro {
+  margin: 0 0 20px;
+  color: #849188;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.auth-note {
+  margin: 0 0 16px;
+  color: #849188;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.auth-email {
+  color: #245c43;
+  overflow-wrap: anywhere;
+}
+
+.auth-actions {
+  margin-top: 4px;
+}
+
+.auth-actions .primary-button {
+  width: 100%;
+}
+
+.auth-links {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin-top: 22px;
+  text-align: center;
+}
+
+.auth-links p {
+  margin: 0;
+  color: #849188;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.auth-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #245c43;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.auth-link:hover {
+  color: #194530;
+}
+
+.auth-link:focus-visible {
+  outline: 2px solid #245c43;
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.auth-card-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 46px;
+  margin-bottom: 16px;
+  border-radius: 13px;
+  background: #e7f0e9;
+  color: #245c43;
+}
+
+.auth-card-centered {
+  text-align: center;
+}
+
+.auth-card-centered .auth-card-icon {
+  margin-left: auto;
+  margin-right: auto;
+}
+
+.auth-card-centered .auth-intro {
+  margin-bottom: 0;
+}
+
+.auth-loader {
+  width: 34px;
+  height: 34px;
+  margin: 6px auto 18px;
+  border: 3px solid #e7f0e9;
+  border-top-color: #245c43;
+  border-radius: 50%;
+  animation: auth-spin 0.9s linear infinite;
+}
+
+.auth-loading-title {
+  margin: 0 0 8px;
+  color: #24352b;
+  font-size: 20px;
+}
+
+@keyframes auth-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* El formulario de auth reutiliza `.ingredient-form`; solo se ajusta el aire
+   entre la ayuda de la contraseña y el campo siguiente. */
+.auth-form .form-hint {
+  margin: -9px 0 16px;
+}
+
+/* Cerrar sesión en el menú lateral */
+
+.sidebar-logout {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #345744;
+  border-radius: 9px;
+  background: transparent;
+  color: #c0d1c5;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  transition: background 0.2s, color 0.2s, border-color 0.2s;
+}
+
+.sidebar-logout:hover:not(:disabled) {
+  border-color: #3d6b52;
+  background: #24543d;
+  color: #ffffff;
+}
+
+.sidebar-logout:disabled {
+  cursor: not-allowed;
+}
+
+.sidebar-logout:focus-visible {
+  outline: 2px solid #9fd0b0;
+  outline-offset: 2px;
+}
+
+.sidebar-logout-error {
+  margin: 0;
+  color: #f4c7c3;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Los nombres largos del negocio o el email no deben romper el menú. */
+.user-info strong,
+.user-info span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-loader {
+    animation-duration: 2.4s;
+  }
+}
+
+@media (max-width: 800px) {
+  .sidebar-logout {
+    justify-content: center;
+    padding: 11px 5px;
+  }
+
+  .sidebar-logout span {
+    display: none;
+  }
+}
+
+@media (max-width: 600px) {
+  .auth-screen {
+    padding: 20px 14px;
+  }
+
+  .auth-card {
+    padding: 24px 22px;
+  }
+
+  .auth-card h2 {
+    font-size: 20px;
+  }
+
+  .auth-brand {
+    margin-bottom: 22px;
+  }
+}
+

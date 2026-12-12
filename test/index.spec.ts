@@ -6,7 +6,11 @@ import schema0003 from "../migrations/0003_ingredient_conversions.sql";
 import schema0004 from "../migrations/0004_mvp_core.sql";
 import schema0005 from "../migrations/0005_e2_ingredients.sql";
 import schema0006 from "../migrations/0006_nutrition.sql";
+import schema0007 from "../migrations/0007_multi_tenant_foundation.sql";
 import { addDaysToDate, todayInArgentina } from "../src/shared/dates";
+import { buildPasswordResetLink } from "../src/server/auth";
+import { NO_BUSINESS_MESSAGE } from "../src/server/errors";
+import { isResendConfigured, isValidAppBaseUrl } from "../src/server/mailer";
 
 const BASE_URL = "http://viandas-pro.test";
 
@@ -33,6 +37,14 @@ const TABLES_IN_DROP_ORDER = [
   "recipes",
   "ingredient_lots",
   "ingredients",
+  // E8.1.2 — tablas de autenticación de la 0007. Se borran DESPUÉS de las
+  // operativas porque todas ellas referencian `businesses(id)`; `businesses`
+  // referencia `users(id)`, y `sessions`/`password_resets` también. Orden
+  // FK-seguro: operativas → businesses → sessions/password_resets → users.
+  "sessions",
+  "password_resets",
+  "businesses",
+  "users",
 ] as const;
 
 /**
@@ -139,14 +151,168 @@ async function applySchema(): Promise<void> {
   await applySql(schema0004);
   await applySql(schema0005);
   await applySql(schema0006);
+  // E8.1.2: la 0007 agrega las tablas de auth y `business_id` (nullable) a las
+  // tablas operativas. Va al final porque depende de 0005 y 0006.
+  await applySql(schema0007);
 }
 
+// ---------------------------------------------------------------------------
+// E8.1.2 — sesión de prueba para la suite
+// ---------------------------------------------------------------------------
+
+/**
+ * La API exige sesión en todo `/api/*` salvo las rutas públicas de auth. Para no
+ * repetir login en cada test, el setup crea un usuario + negocio + sesión con un
+ * token conocido y `api()` adjunta su cookie por defecto. En la base solo queda
+ * el SHA-256 del token, igual que en producción (`sessions.token_hash`).
+ */
+const TEST_SESSION_TOKEN = "test-session-token-e812";
+const TEST_SESSION_COOKIE = `viandas_session=${TEST_SESSION_TOKEN}`;
+const TEST_USER_EMAIL = "sesion-prueba@viandas.test";
+const TEST_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Código de invitación inyectado por `vitest.config.mts` (valor ficticio). */
+const TEST_INVITE_CODE = "test-invite-code-e812";
+
+/**
+ * Id del negocio del fixture principal. Lo captura `seedDefaultSession` en cada
+ * `beforeEach`. Los helpers que siembran filas por SQL directo lo usan como
+ * `business_id` por defecto para que el listado de la API —ya scopeado por
+ * negocio en E8.1.3— vea esas filas.
+ */
+let TEST_BUSINESS_ID = 0;
+
+/** SHA-256 en hex: mismo formato que `sessions.token_hash` en `auth.ts`. */
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value)
+  );
+
+  let hex = "";
+
+  for (const byte of new Uint8Array(digest)) {
+    hex += byte.toString(16).padStart(2, "0");
+  }
+
+  return hex;
+}
+
+/**
+ * Inserta la sesión por defecto: usuario + negocio + sesión vigente.
+ *
+ * `expires_at` queda a 30 días, por encima del umbral de renovación deslizante
+ * (15 días) de `auth.ts`, así que ninguna request normal la extiende ni cambia
+ * fechas que los tests puedan observar. La contraseña del fixture es inerte:
+ * ningún test loguea con este usuario (los de login crean el suyo con
+ * `/api/auth/register`).
+ */
+async function seedDefaultSession(): Promise<void> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + TEST_SESSION_TTL_MS).toISOString();
+  const tokenHash = await sha256Hex(TEST_SESSION_TOKEN);
+
+  await env.viandas_pro_db.batch([
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO users (email, password_hash, password_salt, last_login_at) VALUES (?, ?, ?, ?)"
+      )
+      .bind(
+        TEST_USER_EMAIL,
+        "hash-inerte-de-prueba",
+        "sal-inerte-de-prueba",
+        nowIso
+      ),
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO businesses (owner_user_id, name) SELECT id, ? FROM users WHERE email = ?"
+      )
+      .bind("Negocio de prueba", TEST_USER_EMAIL),
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO sessions (user_id, token_hash, created_at, expires_at) SELECT id, ?, ?, ? FROM users WHERE email = ?"
+      )
+      .bind(tokenHash, nowIso, expiresAt, TEST_USER_EMAIL),
+  ]);
+
+  // E8.1.3: captura del negocio fixture. `business_id` es lo que hace visibles
+  // las filas sembradas por SQL directo a las lecturas ya scopeadas por negocio.
+  const business = await env.viandas_pro_db
+    .prepare(
+      "SELECT id FROM businesses WHERE owner_user_id = (SELECT id FROM users WHERE email = ?)"
+    )
+    .bind(TEST_USER_EMAIL)
+    .first<{ id: number }>();
+
+  TEST_BUSINESS_ID = Number(business?.id ?? 0);
+}
+
+/** Métodos que el router trata como mutación (guarda CSRF de E8.1.2). */
+const MUTATING_METHODS = new Set(["POST", "PUT", "DELETE"]);
+
+/**
+ * Completa un `RequestInit` con la cookie de la sesión de prueba.
+ *
+ * - La cookie se agrega solo si el test no pasó una propia, para que los tests
+ *   de token basura/revocado puedan mandar la suya.
+ * - En mutaciones sin `Content-Type` (casos de 405/404 que no mandan cuerpo) se
+ *   agrega `application/json`: con cookie el router exige ese tipo por CSRF, y
+ *   sin él los 405 históricos se convertirían en 403.
+ * - El resto de los headers propios del test se respetan tal cual.
+ */
+function withTestSession(init?: RequestInit): RequestInit {
+  const headers = new Headers(init?.headers);
+  const method = (init?.method ?? "GET").toUpperCase();
+
+  if (!headers.has("Cookie")) {
+    headers.set("Cookie", TEST_SESSION_COOKIE);
+  }
+
+  if (MUTATING_METHODS.has(method) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  return { ...init, headers };
+}
+
+/** Request autenticada con la sesión de prueba (comportamiento por defecto). */
 async function api(path: string, init?: RequestInit): Promise<Response> {
+  return SELF.fetch(`${BASE_URL}${path}`, withTestSession(init));
+}
+
+/**
+ * Request SIN sesión. Se usa en los tests de auth (gating y rutas públicas):
+ * no manda cookie y no agrega `Content-Type` por su cuenta.
+ */
+async function apiWithoutSession(
+  path: string,
+  init?: RequestInit
+): Promise<Response> {
   return SELF.fetch(`${BASE_URL}${path}`, init);
 }
 
+/** Request con una cookie de sesión explícita (logs de auth de un usuario). */
+async function apiWithCookie(
+  cookie: string,
+  path: string,
+  init?: RequestInit
+): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  const method = (init?.method ?? "GET").toUpperCase();
+
+  if (cookie !== "") {
+    headers.set("Cookie", cookie);
+  }
+
+  if (MUTATING_METHODS.has(method) && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  return SELF.fetch(`${BASE_URL}${path}`, { ...init, headers });
+}
+
 async function postJson(path: string, body: unknown): Promise<Response> {
-  return SELF.fetch(`${BASE_URL}${path}`, {
+  return api(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -212,6 +378,8 @@ beforeEach(async () => {
   await env.viandas_pro_db.exec(drops);
 
   await applySchema();
+  // E8.1.2: sesión vigente por defecto para todo `/api/*` de negocio.
+  await seedDefaultSession();
 });
 
 describe("API de ingredientes", () => {
@@ -751,20 +919,20 @@ describe("API de ingredientes: nutrición y clave de nombre (etapa E2)", () => {
   it("devuelve nutrition null (nunca ceros) para un ingrediente insertado directo en la base", async () => {
     const inserted = await env.viandas_pro_db
       .prepare(
-        `INSERT INTO ingredients (name, category, unit, min_stock)
-         VALUES (?, ?, ?, ?)`
+        `INSERT INTO ingredients (name, category, unit, min_stock, business_id)
+         VALUES (?, ?, ?, ?, ?)`
       )
-      .bind("Lentejas", "Almacén", "kg", 1)
+      .bind("Lentejas", "Almacén", "kg", 1, TEST_BUSINESS_ID)
       .run();
     const directId = Number(inserted.meta.last_row_id);
 
     await env.viandas_pro_db
       .prepare(
         `INSERT INTO ingredient_lots
-         (ingredient_id, quantity, remaining_quantity, unit_cost, purchase_date)
-         VALUES (?, ?, ?, ?, ?)`
+         (ingredient_id, business_id, quantity, remaining_quantity, unit_cost, purchase_date)
+         VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .bind(directId, 4, 4, 1200, "2026-12-01")
+      .bind(directId, TEST_BUSINESS_ID, 4, 4, 1200, "2026-12-01")
       .run();
 
     const ingredients = await listIngredientsE2();
@@ -1209,28 +1377,33 @@ async function deactivateIngredient(id: number): Promise<void> {
 /** Inserta un ingrediente por SQL directo: sin lote y sin `name_key`. */
 async function insertIngredientDirect(
   name: string,
-  unit = "kg"
+  unit = "kg",
+  businessId: number = TEST_BUSINESS_ID
 ): Promise<number> {
   const inserted = await env.viandas_pro_db
     .prepare(
-      `INSERT INTO ingredients (name, category, unit, min_stock)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO ingredients (name, category, unit, min_stock, business_id)
+       VALUES (?, ?, ?, ?, ?)`
     )
-    .bind(name, "Almacén", unit, 1)
+    .bind(name, "Almacén", unit, 1, businessId)
     .run();
 
   return Number(inserted.meta.last_row_id);
 }
 
-async function insertNutritionFixture(ingredientId: number): Promise<void> {
+async function insertNutritionFixture(
+  ingredientId: number,
+  businessId: number = TEST_BUSINESS_ID
+): Promise<void> {
   await env.viandas_pro_db
     .prepare(
       `INSERT INTO ingredient_nutrition
-       (ingredient_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
-       VALUES (?, ?, ?, ?, ?)`
+       (ingredient_id, business_id, kcal_per_100g, protein_g_per_100g, carbs_g_per_100g, fat_g_per_100g)
+       VALUES (?, ?, ?, ?, ?, ?)`
     )
     .bind(
       ingredientId,
+      businessId,
       FIXTURE_NUTRITION.kcalPer100g,
       FIXTURE_NUTRITION.proteinGPer100g,
       FIXTURE_NUTRITION.carbsGPer100g,
@@ -2539,14 +2712,15 @@ async function insertRecipeDirect(
   name: string,
   portions: number,
   defaultShelfLifeDays: number,
-  active: number
+  active: number,
+  businessId: number = TEST_BUSINESS_ID
 ): Promise<number> {
   const inserted = await env.viandas_pro_db
     .prepare(
-      `INSERT INTO recipes (name, portions, default_shelf_life_days, active)
-       VALUES (?, ?, ?, ?)`
+      `INSERT INTO recipes (name, portions, default_shelf_life_days, active, business_id)
+       VALUES (?, ?, ?, ?, ?)`
     )
-    .bind(name, portions, defaultShelfLifeDays, active)
+    .bind(name, portions, defaultShelfLifeDays, active, businessId)
     .run();
 
   return Number(inserted.meta.last_row_id);
@@ -3637,22 +3811,24 @@ async function insertRecipeWithLines(
   portions: number,
   lines: Array<{ ingredientId: number; quantity: number }>,
   defaultShelfLifeDays = 5,
-  active = 1
+  active = 1,
+  businessId: number = TEST_BUSINESS_ID
 ): Promise<number> {
   const recipeId = await insertRecipeDirect(
     name,
     portions,
     defaultShelfLifeDays,
-    active
+    active,
+    businessId
   );
 
   for (const line of lines) {
     await env.viandas_pro_db
       .prepare(
-        `INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity)
-         VALUES (?, ?, ?)`
+        `INSERT INTO recipe_ingredients (recipe_id, ingredient_id, quantity, business_id)
+         VALUES (?, ?, ?, ?)`
       )
-      .bind(recipeId, line.ingredientId, line.quantity)
+      .bind(recipeId, line.ingredientId, line.quantity, businessId)
       .run();
   }
 
@@ -4645,13 +4821,14 @@ async function insertProductionDirect(input: {
   expirationDate: string;
   totalCost?: number;
   costPerPortion?: number;
+  businessId?: number;
 }): Promise<number> {
   const inserted = await env.viandas_pro_db
     .prepare(
       `INSERT INTO productions
          (recipe_id, portions, remaining_portions, produced_at,
-          expiration_date, total_cost, cost_per_portion, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`
+          expiration_date, total_cost, cost_per_portion, notes, business_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`
     )
     .bind(
       input.recipeId,
@@ -4660,7 +4837,8 @@ async function insertProductionDirect(input: {
       input.producedAt,
       input.expirationDate,
       input.totalCost ?? 0,
-      input.costPerPortion ?? 0
+      input.costPerPortion ?? 0,
+      input.businessId ?? TEST_BUSINESS_ID
     )
     .run();
 
@@ -5028,13 +5206,14 @@ async function insertDiscardDirect(input: {
   reason: string;
   discardedAt: string;
   notes?: string | null;
+  businessId?: number;
 }): Promise<number> {
   const inserted = await env.viandas_pro_db
     .prepare(
       `INSERT INTO discards
          (item_type, ingredient_id, lot_id, production_id, quantity,
-          unit_cost, total_loss, reason, discarded_at, notes)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          unit_cost, total_loss, reason, discarded_at, notes, business_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       input.itemType,
@@ -5046,7 +5225,8 @@ async function insertDiscardDirect(input: {
       input.totalLoss,
       input.reason,
       input.discardedAt,
-      input.notes ?? null
+      input.notes ?? null,
+      input.businessId ?? TEST_BUSINESS_ID
     )
     .run();
 
@@ -7299,7 +7479,11 @@ describe("API de ventas: validaciones de stock y rollback (etapa E6.1)", () => {
 
 describe("API de ventas: validaciones de entrada (etapa E6.1)", () => {
   it("rechaza JSON malformado o un cuerpo que no es objeto", async () => {
-    const malformed = await SELF.fetch(`${BASE_URL}/api/sales`, {
+    // E8.1.2: `/api/sales` es ruta de negocio y exige sesión. La request pasa
+    // por `api()` (cookie de la sesión de prueba) para que el caso siga
+    // ejercitando el parseo del cuerpo del handler y no el gating (401).
+    // La aserción de 400 no cambia.
+    const malformed = await api("/api/sales", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: "{no es json",
@@ -10385,5 +10569,3508 @@ describe("API de dashboard: serie diaria (etapa E7.2)", () => {
       marginPct: 66.67,
       unitsSold: 3,
     });
+  });
+});
+
+// ===========================================================================
+// E8.1.2 — Autenticación: correcciones de cierre (QA)
+//
+// Cubre las correcciones del backend de auth: consumo atómico del token de
+// reset, login acotado antes de PBKDF2, lector de cuerpo limitado a 16 KiB,
+// enlace de recupero por fragmento y validación de `APP_BASE_URL`.
+//
+// Los mensajes se copian LITERALMENTE de `src/server/auth.ts`: no se exportan y
+// son parte del contrato visible para la persona usuaria, así que si cambian el
+// test debe fallar.
+// ===========================================================================
+
+/** Mismo valor que inyecta `vitest.config.mts` (`miniflare.bindings`). */
+const AUTH_TEST_INVITE_CODE = "test-invite-code-e812";
+const AUTH_INVALID_BODY_MESSAGE = "Revisá los datos enviados.";
+const AUTH_BODY_TOO_LARGE_MESSAGE = "La solicitud es demasiado grande.";
+const AUTH_INVALID_CREDENTIALS_MESSAGE = "Email o contraseña inválidos.";
+const AUTH_INVALID_RESET_LINK_MESSAGE =
+  "El enlace no es válido o ya expiró. Pedí uno nuevo.";
+const AUTH_PASSWORD_UPDATED_MESSAGE = "Contraseña actualizada. Iniciá sesión.";
+const AUTH_SESSION_REQUIRED_MESSAGE =
+  "No hay sesión iniciada. Iniciá sesión para continuar.";
+
+/** POST público a `/api/auth/*`: sin cookie (las rutas probadas son públicas). */
+async function postAuth(path: string, body: unknown): Promise<Response> {
+  return postAuthRaw(path, JSON.stringify(body));
+}
+
+/** POST público con el cuerpo tal cual (para probar JSON inválido o enorme). */
+async function postAuthRaw(path: string, body: string): Promise<Response> {
+  return apiWithoutSession(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+  });
+}
+
+type RegisteredTestUser = { id: number; email: string; cookie: string };
+
+/** Extrae `viandas_session=<token>` del `Set-Cookie` de una respuesta. */
+function sessionCookieFrom(response: Response): string {
+  const setCookie = response.headers.get("Set-Cookie") ?? "";
+  const match = /(?:^|;\s*)viandas_session=([^;]*)/.exec(setCookie);
+
+  expect(match?.[1], "la respuesta debe traer la cookie de sesión").toBeTruthy();
+
+  return `viandas_session=${match?.[1] ?? ""}`;
+}
+
+/**
+ * Alta real por `POST /api/auth/register` (camino público, código de invitación
+ * del binding de tests). Devuelve el id del usuario y su cookie de sesión.
+ */
+async function registerUser(
+  email: string,
+  password: string,
+  businessName = "Negocio de prueba auth"
+): Promise<RegisteredTestUser> {
+  const response = await postAuth("/api/auth/register", {
+    email,
+    password,
+    businessName,
+    inviteCode: AUTH_TEST_INVITE_CODE,
+  });
+
+  expect(response.status, `registro de ${email}`).toBe(201);
+
+  const body = (await response.json()) as { user: { id: number } };
+
+  return {
+    id: body.user.id,
+    email,
+    cookie: sessionCookieFrom(response),
+  };
+}
+
+/** Inserta un reset con el SHA-256 del token, igual que `requestPasswordReset`. */
+async function seedPasswordReset(
+  userId: number,
+  token: string,
+  options: { expiresAt?: string; usedAt?: string | null } = {}
+): Promise<string> {
+  const tokenHash = await sha256Hex(token);
+  const now = new Date();
+  const expiresAt =
+    options.expiresAt ??
+    new Date(now.getTime() + 60 * 60 * 1000).toISOString();
+
+  await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO password_resets (user_id, token_hash, created_at, expires_at, used_at)
+       VALUES (?, ?, ?, ?, ?)`
+    )
+    .bind(userId, tokenHash, now.toISOString(), expiresAt, options.usedAt ?? null)
+    .run();
+
+  return tokenHash;
+}
+
+type PasswordResetRow = {
+  id: number;
+  user_id: number;
+  used_at: string | null;
+  expires_at: string;
+};
+
+async function readPasswordReset(
+  token: string
+): Promise<PasswordResetRow | null> {
+  return env.viandas_pro_db
+    .prepare(
+      "SELECT id, user_id, used_at, expires_at FROM password_resets WHERE token_hash = ?"
+    )
+    .bind(await sha256Hex(token))
+    .first<PasswordResetRow>();
+}
+
+/** Filas del token y cuántas quedaron usadas (invariante del consumo único). */
+async function countPasswordResetUsage(
+  token: string
+): Promise<{ total: number; used: number }> {
+  const row = await env.viandas_pro_db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              SUM(CASE WHEN used_at IS NOT NULL THEN 1 ELSE 0 END) AS used
+         FROM password_resets
+        WHERE token_hash = ?`
+    )
+    .bind(await sha256Hex(token))
+    .first<{ total: number; used: number | null }>();
+
+  return { total: row?.total ?? 0, used: row?.used ?? 0 };
+}
+
+async function loginRequest(
+  email: unknown,
+  password: unknown
+): Promise<Response> {
+  return postAuth("/api/auth/login", { email, password });
+}
+
+async function resetRequest(
+  token: unknown,
+  newPassword: unknown
+): Promise<Response> {
+  return postAuth("/api/auth/password/reset", { token, newPassword });
+}
+
+describe("API de auth: consumo atómico del reset de contraseña (E8.1.2)", () => {
+  it("un token usado por dos POST simultáneos se consume una sola vez", async () => {
+    const user = await registerUser("reset-concurrente@viandas.test", "inicial-123");
+    const token = "reset-token-concurrente-e812";
+
+    await seedPasswordReset(user.id, token);
+
+    const passwordA = "reset-concurrente-aaa";
+    const passwordB = "reset-concurrente-bbb";
+
+    // Dos resets en paralelo con el mismo token y contraseñas nuevas distintas.
+    // Si Miniflare serializa las requests, el orden no está garantizado: por eso
+    // el test NO exige un ganador fijo, solo que haya EXACTAMENTE uno.
+    const [first, second] = await Promise.all([
+      resetRequest(token, passwordA),
+      resetRequest(token, passwordB),
+    ]);
+
+    const responses = [first, second];
+    const statuses = responses.map((response) => response.status).sort();
+
+    expect(statuses).toEqual([200, 400]);
+
+    const winnerIndex = responses.findIndex((response) => response.status === 200);
+    const loserIndex = winnerIndex === 0 ? 1 : 0;
+
+    expect(await responses[winnerIndex].json()).toEqual({
+      message: AUTH_PASSWORD_UPDATED_MESSAGE,
+    });
+    expect(await responses[loserIndex].json()).toEqual({
+      error: AUTH_INVALID_RESET_LINK_MESSAGE,
+    });
+
+    // La contraseña vigente es la del ganador; la del perdedor nunca se aplicó.
+    const winningPassword = winnerIndex === 0 ? passwordA : passwordB;
+    const losingPassword = winnerIndex === 0 ? passwordB : passwordA;
+
+    const winningLogin = await loginRequest(user.email, winningPassword);
+    expect(winningLogin.status).toBe(200);
+
+    const losingLogin = await loginRequest(user.email, losingPassword);
+    expect(losingLogin.status).toBe(401);
+    expect(await losingLogin.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    // El token quedó usado una sola vez en la base.
+    const row = await readPasswordReset(token);
+    expect(row?.used_at).not.toBeNull();
+    expect(row?.user_id).toBe(user.id);
+
+    const usage = await countPasswordResetUsage(token);
+    expect(usage).toEqual({ total: 1, used: 1 });
+  });
+
+  it("reutilizar un token ya consumido responde 400 y no cambia la contraseña", async () => {
+    const user = await registerUser("reset-secuencial@viandas.test", "inicial-123");
+    const token = "reset-token-secuencial-e812";
+
+    await seedPasswordReset(user.id, token);
+
+    const firstReset = await resetRequest(token, "primer-reset-123");
+    expect(firstReset.status).toBe(200);
+
+    const rowAfterFirst = await readPasswordReset(token);
+    expect(rowAfterFirst?.used_at).not.toBeNull();
+
+    const secondReset = await resetRequest(token, "segundo-reset-456");
+    expect(secondReset.status).toBe(400);
+    expect(await secondReset.json()).toEqual({
+      error: AUTH_INVALID_RESET_LINK_MESSAGE,
+    });
+
+    // El intento repetido no reescribe la marca de uso ni la contraseña.
+    const rowAfterSecond = await readPasswordReset(token);
+    expect(rowAfterSecond?.used_at).toBe(rowAfterFirst?.used_at);
+    expect(await countPasswordResetUsage(token)).toEqual({ total: 1, used: 1 });
+
+    // La contraseña vigente sigue siendo la del primer reset.
+    expect((await loginRequest(user.email, "primer-reset-123")).status).toBe(200);
+    expect((await loginRequest(user.email, "segundo-reset-456")).status).toBe(401);
+
+    // El reset revoca las sesiones abiertas: la cookie del registro ya no sirve.
+    const meWithOldCookie = await apiWithCookie(user.cookie, "/api/auth/me");
+    expect(meWithOldCookie.status).toBe(401);
+    expect(await meWithOldCookie.json()).toEqual({
+      error: AUTH_SESSION_REQUIRED_MESSAGE,
+    });
+  });
+});
+
+describe("API de auth: login acotado antes de PBKDF2 (E8.1.2)", () => {
+  it("responde 401 genérico (nunca 500) con email o password fuera de rango", async () => {
+    const user = await registerUser("login-limites@viandas.test", "clave-correcta-1");
+
+    // 201 caracteres: por encima del máximo de 200 de la API, corta antes de
+    // derivar el hash.
+    const longPassword = await loginRequest(user.email, "a".repeat(201));
+    expect(longPassword.status).toBe(401);
+    expect(await longPassword.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    // 200 es el máximo válido: se procesa y falla por credencial, no por forma.
+    const maxPassword = await loginRequest(user.email, "a".repeat(200));
+    expect(maxPassword.status).toBe(401);
+    expect(await maxPassword.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    const shortPassword = await loginRequest(user.email, "corta");
+    expect(shortPassword.status).toBe(401);
+
+    // 250 + "@b.com" = 256 caracteres: supera el tope de 254 del email.
+    const longEmail = await loginRequest(
+      `${"a".repeat(250)}@b.com`,
+      "clave-correcta-1"
+    );
+    expect(longEmail.status).toBe(401);
+    expect(await longEmail.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    // Los rechazos no tocaron la cuenta: la credencial correcta sigue entrando.
+    const okLogin = await loginRequest(user.email, "clave-correcta-1");
+    expect(okLogin.status).toBe(200);
+  });
+
+  it("responde 401 genérico ante tipos no-string, sin 500", async () => {
+    const user = await registerUser("login-tipos@viandas.test", "clave-correcta-2");
+
+    const cases: Array<[unknown, unknown]> = [
+      [user.email, 12345678],
+      [user.email, { password: "clave-correcta-2" }],
+      [user.email, ["clave-correcta-2"]],
+      [user.email, null],
+      [user.email, true],
+      [123, "clave-correcta-2"],
+      [{ email: user.email }, "clave-correcta-2"],
+      [null, "clave-correcta-2"],
+    ];
+
+    for (const [email, password] of cases) {
+      const response = await loginRequest(email, password);
+
+      expect(
+        response.status,
+        `login con email=${JSON.stringify(email)} password=${JSON.stringify(
+          password
+        )}`
+      ).toBe(401);
+      expect(await response.json()).toEqual({
+        error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+      });
+    }
+  });
+
+  it("una contraseña de longitud válida pero errónea sigue dando el 401 genérico", async () => {
+    const user = await registerUser("login-erronea@viandas.test", "clave-correcta-3");
+
+    const wrongPassword = await loginRequest(user.email, "otra-clave-99");
+    expect(wrongPassword.status).toBe(401);
+    expect(await wrongPassword.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+
+    // Email inexistente: mismo mensaje y estado, sin 500 ni filtración.
+    const unknownEmail = await loginRequest("no-existe@viandas.test", "otra-clave-99");
+    expect(unknownEmail.status).toBe(401);
+    expect(await unknownEmail.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+  });
+});
+
+describe("API de auth: cuerpo acotado a 16 KiB (E8.1.2)", () => {
+  it("rechaza con 413 y el mensaje fijado un cuerpo mayor a 16 KiB", async () => {
+    // ~17 KiB de relleno en un único campo: el tope se aplica al leer el cuerpo,
+    // antes de parsear JSON y de validar campos.
+    const huge = "a".repeat(17 * 1024);
+
+    const login = await postAuth("/api/auth/login", {
+      email: "a@b.com",
+      password: huge,
+    });
+    expect(login.status).toBe(413);
+    expect(await login.json()).toEqual({ error: AUTH_BODY_TOO_LARGE_MESSAGE });
+
+    const register = await postAuth("/api/auth/register", {
+      email: "a@b.com",
+      password: "clave-correcta-4",
+      businessName: huge,
+      inviteCode: AUTH_TEST_INVITE_CODE,
+    });
+    expect(register.status).toBe(413);
+    expect(await register.json()).toEqual({ error: AUTH_BODY_TOO_LARGE_MESSAGE });
+
+    const request = await postAuth("/api/auth/password/request", {
+      email: `${huge}@b.com`,
+    });
+    expect(request.status).toBe(413);
+    expect(await request.json()).toEqual({ error: AUTH_BODY_TOO_LARGE_MESSAGE });
+
+    const reset = await postAuth("/api/auth/password/reset", {
+      token: "token-cuerpo-grande",
+      newPassword: huge,
+    });
+    expect(reset.status).toBe(413);
+    expect(await reset.json()).toEqual({ error: AUTH_BODY_TOO_LARGE_MESSAGE });
+
+    // Nada se escribió: el token de reset inventado no existe y no hay usuarios
+    // nuevos (solo la sesión de prueba del `beforeEach`).
+    expect(await countPasswordResetUsage("token-cuerpo-grande")).toEqual({
+      total: 0,
+      used: 0,
+    });
+  });
+
+  it("mantiene el 400 de JSON inválido chico y no corta un cuerpo válido normal", async () => {
+    const user = await registerUser("cuerpo@viandas.test", "clave-correcta-5");
+
+    const malformed = await postAuthRaw("/api/auth/login", "{no es json");
+    expect(malformed.status).toBe(400);
+    expect(await malformed.json()).toEqual({ error: AUTH_INVALID_BODY_MESSAGE });
+
+    // Válido como JSON pero no un objeto: mismo 400 del contrato previo.
+    for (const raw of ["", "null", "[]", '"texto"', "42"]) {
+      const response = await postAuthRaw("/api/auth/login", raw);
+      expect(response.status, `cuerpo ${JSON.stringify(raw)}`).toBe(400);
+      expect(await response.json()).toEqual({ error: AUTH_INVALID_BODY_MESSAGE });
+    }
+
+    const okLogin = await loginRequest(user.email, "clave-correcta-5");
+    expect(okLogin.status).toBe(200);
+
+    // Justo debajo del tope: el cuerpo NO se corta (401 por credencial, no 413).
+    // 16245 bytes < 16384 con este email.
+    const nearLimit = await loginRequest(user.email, "a".repeat(16_200));
+    expect(nearLimit.status).toBe(401);
+    expect(await nearLimit.json()).toEqual({
+      error: AUTH_INVALID_CREDENTIALS_MESSAGE,
+    });
+  });
+});
+
+describe("auth: enlace de recupero y base del enlace (E8.1.2)", () => {
+  it("buildPasswordResetLink pone el token en el fragmento y nunca en la query", () => {
+    const link = buildPasswordResetLink("https://viandas.test", "token-abc");
+
+    expect(link).toBe("https://viandas.test/reset-password#token=token-abc");
+    expect(link).not.toContain("?token=");
+
+    const url = new URL(link);
+    expect(url.pathname).toBe("/reset-password");
+    expect(url.search).toBe("");
+    expect(url.hash).toBe("#token=token-abc");
+
+    // Barras finales y espacios externos se normalizan para no duplicar "/".
+    expect(buildPasswordResetLink("https://viandas.test///", "t")).toBe(
+      "https://viandas.test/reset-password#token=t"
+    );
+    expect(buildPasswordResetLink("  https://viandas.test/  ", "t")).toBe(
+      "https://viandas.test/reset-password#token=t"
+    );
+
+    // El token se codifica como componente del fragmento (no rompe la URL).
+    const encoded = buildPasswordResetLink("https://viandas.test", "a b&c=d#e");
+    expect(encoded).toBe(
+      "https://viandas.test/reset-password#token=a%20b%26c%3Dd%23e"
+    );
+    expect(new URL(encoded).search).toBe("");
+    expect(new URL(encoded).hash).toBe("#token=a%20b%26c%3Dd%23e");
+  });
+
+  it("isValidAppBaseUrl acepta HTTPS y localhost/127.0.0.1 HTTP, y rechaza el resto", () => {
+    const valid = [
+      "https://viandas.test",
+      "https://app.viandas.test/panel",
+      "HTTPS://VIANDAS.TEST",
+      "http://localhost:5173",
+      "http://127.0.0.1:5173",
+      "  https://viandas.test  ",
+    ];
+
+    for (const value of valid) {
+      expect(isValidAppBaseUrl(value), `debería aceptar ${JSON.stringify(value)}`).toBe(
+        true
+      );
+    }
+
+    const invalid = [
+      // HTTP solo se admite para localhost/127.0.0.1.
+      "http://viandas.test",
+      "http://192.168.0.10:5173",
+      "http://127.0.0.2:5173",
+      // Protocolos no HTTP(S), esquemas raros y texto que no es URL.
+      "ftp://viandas.test",
+      "javascript:alert(1)",
+      "localhost:5173",
+      "viandas.test",
+      "",
+      "   ",
+      "https://",
+    ];
+
+    for (const value of invalid) {
+      expect(
+        isValidAppBaseUrl(value),
+        `debería rechazar ${JSON.stringify(value)}`
+      ).toBe(false);
+    }
+  });
+});
+
+// ===========================================================================
+// E8.1.2 — Correcciones M1/M2 y tests mínimos M4 del review de seguridad
+//
+// Fija con la API real (SELF.fetch) el gating de sesión, la guarda CSRF, el
+// registro por invitación y la renovación deslizante que reemite `Set-Cookie`.
+// La base del enlace (M2) se cubre con los helpers exportados de
+// `src/server/mailer.ts` y, por integración, con el 200 genérico de
+// `password/request` en un entorno SIN `APP_BASE_URL` ni Resend.
+// ===========================================================================
+
+const AUTH_REGISTRATION_CLOSED_MESSAGE =
+  "El registro está cerrado por invitación.";
+const AUTH_DUPLICATE_EMAIL_MESSAGE = "Ya existe una cuenta con ese email.";
+const AUTH_CSRF_ERROR_MESSAGE = "La solicitud no es válida.";
+const AUTH_DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Inserta una sesión adicional del usuario fixture con el token indicado y un
+ * `expires_at` cercano (por defecto +2 días, por debajo del umbral de 15 días de
+ * la renovación deslizante). El test conoce el token en claro; en DB queda solo
+ * su SHA-256, igual que `createSessionForUser`.
+ */
+async function seedNearExpirySession(
+  token: string,
+  daysFromNow = 2
+): Promise<string> {
+  const now = new Date();
+  const expiresAt = new Date(
+    now.getTime() + daysFromNow * AUTH_DAY_MS
+  ).toISOString();
+  const tokenHash = await sha256Hex(token);
+
+  await env.viandas_pro_db
+    .prepare(
+      `INSERT INTO sessions (user_id, token_hash, created_at, expires_at)
+       SELECT id, ?, ?, ? FROM users WHERE email = ?`
+    )
+    .bind(tokenHash, now.toISOString(), expiresAt, TEST_USER_EMAIL)
+    .run();
+
+  return expiresAt;
+}
+
+async function readSessionByToken(token: string): Promise<{
+  id: number;
+  expires_at: string;
+  revoked_at: string | null;
+} | null> {
+  return env.viandas_pro_db
+    .prepare(
+      "SELECT id, expires_at, revoked_at FROM sessions WHERE token_hash = ?"
+    )
+    .bind(await sha256Hex(token))
+    .first<{ id: number; expires_at: string; revoked_at: string | null }>();
+}
+
+/**
+ * Verifica que la respuesta reemitió la cookie de sesión con el MISMO token y
+ * los atributos exactos de `buildSessionCookie`, y devuelve el token emitido.
+ */
+function expectRenewedSessionCookie(response: Response, token: string): void {
+  const setCookie = response.headers.get("Set-Cookie");
+
+  expect(
+    setCookie,
+    "la renovación deslizante debe reemitir Set-Cookie"
+  ).not.toBeNull();
+
+  const value = setCookie ?? "";
+  const match = /(?:^|;\s*)viandas_session=([^;]+)/.exec(value);
+
+  expect(match?.[1]).toBe(token);
+  expect(value).toContain("HttpOnly");
+  expect(value).toContain("Secure");
+  expect(value).toContain("SameSite=Lax");
+  expect(value).toContain("Path=/");
+  expect(value).toContain("Max-Age=2592000");
+}
+
+/** La sesión quedó extendida ~30 días desde la renovación (y más que antes). */
+async function expectSessionExtended(
+  token: string,
+  previousExpiresAt: string
+): Promise<void> {
+  const row = await readSessionByToken(token);
+
+  expect(row, "la sesión renovada debe seguir existiendo").not.toBeNull();
+  expect(row?.revoked_at).toBeNull();
+
+  const expiresAt = new Date(row?.expires_at ?? "").getTime();
+  const now = Date.now();
+
+  expect(expiresAt).toBeGreaterThan(now + 29 * AUTH_DAY_MS);
+  expect(expiresAt).toBeLessThanOrEqual(now + 31 * AUTH_DAY_MS);
+  expect(expiresAt).toBeGreaterThan(new Date(previousExpiresAt).getTime());
+}
+
+describe("API de auth: gating de sesión y CSRF (M4, E8.1.2)", () => {
+  it("sin cookie, todas las rutas de negocio responden 401 de sesión", async () => {
+    const businessRoutes: Array<{ method: string; path: string }> = [
+      { method: "GET", path: "/api/ingredients" },
+      { method: "POST", path: "/api/productions" },
+      { method: "GET", path: "/api/sales" },
+      { method: "GET", path: "/api/sales/1" },
+      { method: "GET", path: "/api/dashboard" },
+    ];
+
+    for (const route of businessRoutes) {
+      const response = await apiWithoutSession(route.path, {
+        method: route.method,
+      });
+
+      expect(
+        response.status,
+        `${route.method} ${route.path} sin sesión`
+      ).toBe(401);
+      expect(await response.json()).toEqual({
+        error: AUTH_SESSION_REQUIRED_MESSAGE,
+      });
+    }
+  });
+
+  it("una ruta pública de auth responde su 401 de credenciales, no el de gating", async () => {
+    const response = await postAuth("/api/auth/login", {
+      email: "sin-cuenta@viandas.test",
+      password: "clave-invalida-1",
+    });
+
+    expect(response.status).toBe(401);
+    const body = (await response.json()) as { error: string };
+
+    expect(body).toEqual({ error: AUTH_INVALID_CREDENTIALS_MESSAGE });
+    expect(body.error).not.toBe(AUTH_SESSION_REQUIRED_MESSAGE);
+  });
+
+  it("una mutación con cookie y Content-Type no-JSON responde 403 sin escribir", async () => {
+    // Cuerpo JSON-válido pero enviado como text/plain: el navegador sí puede
+    // mandarlo cross-site, por eso la guarda CSRF lo corta ANTES del handler.
+    const payload = {
+      name: "Ingrediente CSRF",
+      category: "Carnes",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 80000,
+      supplier: "Granja Sur",
+      purchaseDate: "2026-12-01",
+      expirationDate: "2026-12-10",
+      minStock: 2,
+      gramsPerUnit: null,
+      nutrition: {
+        kcalPer100g: 165,
+        proteinGPer100g: 31,
+        carbsGPer100g: 0,
+        fatGPer100g: 3.6,
+      },
+      gramsPerMl: null,
+    };
+
+    const blocked = await apiWithCookie(TEST_SESSION_COOKIE, "/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain" },
+      body: JSON.stringify(payload),
+    });
+
+    expect(blocked.status).toBe(403);
+    expect(await blocked.json()).toEqual({ error: AUTH_CSRF_ERROR_MESSAGE });
+    expect(await countInTable("ingredients")).toBe(0);
+    expect(await countInTable("ingredient_lots")).toBe(0);
+
+    // La MISMA mutación con JSON y la misma cookie sigue su flujo normal.
+    const accepted = await api("/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    expect(accepted.status).toBe(201);
+    expect(await countInTable("ingredients")).toBe(1);
+  });
+});
+
+describe("API de auth: registro por invitación (M4, E8.1.2)", () => {
+  it("rechaza con 403 un código de invitación erróneo o ausente sin crear cuenta", async () => {
+    const wrong = await postAuth("/api/auth/register", {
+      email: "invitado@viandas.test",
+      password: "clave-valida-1",
+      businessName: "Negocio invitado",
+      inviteCode: "codigo-incorrecto",
+    });
+
+    expect(wrong.status).toBe(403);
+    expect(await wrong.json()).toEqual({
+      error: AUTH_REGISTRATION_CLOSED_MESSAGE,
+    });
+
+    const missing = await postAuth("/api/auth/register", {
+      email: "invitado@viandas.test",
+      password: "clave-valida-1",
+      businessName: "Negocio invitado",
+    });
+
+    expect(missing.status).toBe(403);
+    expect(await missing.json()).toEqual({
+      error: AUTH_REGISTRATION_CLOSED_MESSAGE,
+    });
+
+    // Solo queda el usuario fixture del `beforeEach`: el 403 no escribió nada.
+    expect(await countInTable("users")).toBe(1);
+    expect(await countInTable("businesses")).toBe(1);
+  });
+
+  it("rechaza con 409 un email duplicado aunque cambie mayúsculas y espacios", async () => {
+    const user = await registerUser(
+      "duplicado-auth@viandas.test",
+      "clave-valida-2"
+    );
+
+    const duplicate = await postAuth("/api/auth/register", {
+      email: "  Duplicado-Auth@Viandas.Test  ",
+      password: "otra-clave-3",
+      businessName: "Otro negocio",
+      inviteCode: AUTH_TEST_INVITE_CODE,
+    });
+
+    expect(duplicate.status).toBe(409);
+    expect(await duplicate.json()).toEqual({
+      error: AUTH_DUPLICATE_EMAIL_MESSAGE,
+    });
+
+    // Fixture + usuario registrado: el duplicado no creó nada.
+    expect(await countInTable("users")).toBe(2);
+    expect(await countInTable("businesses")).toBe(2);
+
+    // La credencial original sigue funcionando; la del intento duplicado no.
+    expect((await loginRequest(user.email, "clave-valida-2")).status).toBe(200);
+    expect((await loginRequest(user.email, "otra-clave-3")).status).toBe(401);
+  });
+});
+
+describe("API de auth: renovación deslizante reemite la cookie (M1, E8.1.2)", () => {
+  it("GET /api/auth/me con sesión por vencer reemite la cookie y extiende la sesión", async () => {
+    const token = "test-session-renew-me-e812";
+    const previousExpiresAt = await seedNearExpirySession(token, 2);
+
+    const response = await apiWithCookie(
+      `viandas_session=${token}`,
+      "/api/auth/me"
+    );
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      user: { email: TEST_USER_EMAIL },
+    });
+
+    expectRenewedSessionCookie(response, token);
+    await expectSessionExtended(token, previousExpiresAt);
+  });
+
+  it("una ruta de negocio con sesión por vencer también reemite la cookie (router)", async () => {
+    const token = "test-session-renew-business-e812";
+    const previousExpiresAt = await seedNearExpirySession(token, 2);
+
+    const response = await apiWithCookie(
+      `viandas_session=${token}`,
+      "/api/ingredients"
+    );
+
+    expect(response.status).toBe(200);
+    expect(Array.isArray(await response.json())).toBe(true);
+
+    // La reemisión de negocio la aplica `applyRenewedCookie` en el router.
+    expectRenewedSessionCookie(response, token);
+    await expectSessionExtended(token, previousExpiresAt);
+  });
+
+  it("una sesión normal (+30 días) NO reemite Set-Cookie ni se extiende", async () => {
+    const before = await readSessionByToken(TEST_SESSION_TOKEN);
+
+    expect(before).not.toBeNull();
+
+    const me = await api("/api/auth/me");
+    expect(me.status).toBe(200);
+    expect(me.headers.get("Set-Cookie")).toBeNull();
+
+    const ingredients = await api("/api/ingredients");
+    expect(ingredients.status).toBe(200);
+    expect(ingredients.headers.get("Set-Cookie")).toBeNull();
+
+    const after = await readSessionByToken(TEST_SESSION_TOKEN);
+    expect(after?.expires_at).toBe(before?.expires_at);
+    expect(after?.revoked_at).toBeNull();
+  });
+});
+
+describe("auth: base del enlace fail-closed (M2, E8.1.2)", () => {
+  it("isValidAppBaseUrl rechaza URLs con credenciales embebidas", () => {
+    const withCredentials = [
+      "https://user:pass@viandas.test",
+      "https://user@viandas.test",
+      "https://:pass@viandas.test",
+      "https://user:pass@app.viandas.test/panel",
+      "http://user:pass@localhost:5173",
+      // Credenciales codificadas también cuentan: el parser las decodifica.
+      "https://us%65r:pa%73s@viandas.test",
+    ];
+
+    for (const value of withCredentials) {
+      expect(
+        isValidAppBaseUrl(value),
+        `debería rechazar credenciales embebidas en ${JSON.stringify(value)}`
+      ).toBe(false);
+    }
+
+    // Control: la misma URL sin credenciales sí es válida.
+    expect(isValidAppBaseUrl("https://viandas.test")).toBe(true);
+  });
+
+  it("isResendConfigured exige las dos variables presentes y no vacías", () => {
+    expect(isResendConfigured({})).toBe(false);
+    expect(isResendConfigured({ RESEND_API_KEY: "re_clave" })).toBe(false);
+    expect(
+      isResendConfigured({ RESEND_FROM_EMAIL: "no-reply@viandas.test" })
+    ).toBe(false);
+    expect(
+      isResendConfigured({
+        RESEND_API_KEY: "   ",
+        RESEND_FROM_EMAIL: "no-reply@viandas.test",
+      })
+    ).toBe(false);
+    expect(
+      isResendConfigured({
+        RESEND_API_KEY: "re_clave",
+        RESEND_FROM_EMAIL: "   ",
+      })
+    ).toBe(false);
+    expect(
+      isResendConfigured({
+        RESEND_API_KEY: "re_clave",
+        RESEND_FROM_EMAIL: "no-reply@viandas.test",
+      })
+    ).toBe(true);
+  });
+
+  it("password/request sin APP_BASE_URL ni Resend mantiene el 200 genérico", async () => {
+    // El entorno de tests no trae `APP_BASE_URL` ni credenciales de Resend:
+    // `resolveAppBaseUrl` cae al origen del request (solo dev/test) y el mailer
+    // es no-op. La respuesta es la misma exista o no el email.
+    const existing = await postAuth("/api/auth/password/request", {
+      email: TEST_USER_EMAIL,
+    });
+
+    expect(existing.status).toBe(200);
+    expect(await existing.json()).toEqual({
+      message:
+        "Si el email existe, te enviamos un enlace para restablecer tu contraseña.",
+    });
+
+    const unknown = await postAuth("/api/auth/password/request", {
+      email: "no-existe@viandas.test",
+    });
+
+    expect(unknown.status).toBe(200);
+    expect(await unknown.json()).toEqual({
+      message:
+        "Si el email existe, te enviamos un enlace para restablecer tu contraseña.",
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: ingredientes y compras
+// ---------------------------------------------------------------------------
+//
+// Cada `it` arma un segundo tenant (usuario + negocio + sesión B) por SQL
+// directo y verifica contra HTTP y contra la base que A y B no se filtran datos.
+// El fixture principal (A) lo sigue creando el `beforeEach` global.
+
+const TEST_B_USER_EMAIL = "sesion-b-e813@viandas.test";
+const TEST_B_SESSION_TOKEN = "test-session-token-b-e813";
+const TEST_B_SESSION_COOKIE = `viandas_session=${TEST_B_SESSION_TOKEN}`;
+
+const TEST_NO_BUSINESS_EMAIL = "sin-negocio-e813@viandas.test";
+const TEST_NO_BUSINESS_TOKEN = "test-session-token-sin-negocio-e813";
+const TEST_NO_BUSINESS_COOKIE = `viandas_session=${TEST_NO_BUSINESS_TOKEN}`;
+
+/**
+ * Crea un segundo tenant completo por SQL directo, sin tocar el fixture
+ * principal. Devuelve el id de su negocio y la cookie de su sesión.
+ */
+async function seedSecondBusiness(): Promise<{
+  businessId: number;
+  cookie: string;
+}> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + TEST_SESSION_TTL_MS).toISOString();
+  const tokenHash = await sha256Hex(TEST_B_SESSION_TOKEN);
+
+  await env.viandas_pro_db.batch([
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO users (email, password_hash, password_salt, last_login_at) VALUES (?, ?, ?, ?)"
+      )
+      .bind(TEST_B_USER_EMAIL, "hash-b-e813", "sal-b-e813", nowIso),
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO businesses (owner_user_id, name) SELECT id, ? FROM users WHERE email = ?"
+      )
+      .bind("Negocio B", TEST_B_USER_EMAIL),
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO sessions (user_id, token_hash, created_at, expires_at) SELECT id, ?, ?, ? FROM users WHERE email = ?"
+      )
+      .bind(tokenHash, nowIso, expiresAt, TEST_B_USER_EMAIL),
+  ]);
+
+  const business = await env.viandas_pro_db
+    .prepare(
+      "SELECT id FROM businesses WHERE owner_user_id = (SELECT id FROM users WHERE email = ?)"
+    )
+    .bind(TEST_B_USER_EMAIL)
+    .first<{ id: number }>();
+
+  return {
+    businessId: Number(business?.id ?? 0),
+    cookie: TEST_B_SESSION_COOKIE,
+  };
+}
+
+/** Crea un usuario + sesión vigente SIN negocio (caso 403 de E8.1.3). */
+async function seedSessionWithoutBusiness(): Promise<string> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAt = new Date(now.getTime() + TEST_SESSION_TTL_MS).toISOString();
+  const tokenHash = await sha256Hex(TEST_NO_BUSINESS_TOKEN);
+
+  await env.viandas_pro_db.batch([
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO users (email, password_hash, password_salt, last_login_at) VALUES (?, ?, ?, ?)"
+      )
+      .bind(TEST_NO_BUSINESS_EMAIL, "hash-nb-e813", "sal-nb-e813", nowIso),
+    env.viandas_pro_db
+      .prepare(
+        "INSERT INTO sessions (user_id, token_hash, created_at, expires_at) SELECT id, ?, ?, ? FROM users WHERE email = ?"
+      )
+      .bind(tokenHash, nowIso, expiresAt, TEST_NO_BUSINESS_EMAIL),
+  ]);
+
+  return TEST_NO_BUSINESS_COOKIE;
+}
+
+/** Alta de ingrediente con la cookie indicada; exige 201 y devuelve el id. */
+async function createIngredientAs(
+  cookie: string,
+  overrides: Record<string, unknown> = {}
+): Promise<number> {
+  const response = await apiWithCookie(cookie, "/api/ingredients", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(ingredientBody(overrides)),
+  });
+
+  expect(response.status).toBe(201);
+  const body = (await response.json()) as { id: number };
+  return body.id;
+}
+
+/** Listado de ingredientes con la cookie indicada. */
+async function listIngredientsAs(cookie: string): Promise<IngredientApi[]> {
+  const response = await apiWithCookie(cookie, "/api/ingredients");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as IngredientApi[];
+}
+
+async function readIngredientBusinessId(id: number): Promise<number | null> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT business_id FROM ingredients WHERE id = ?")
+    .bind(id)
+    .first<{ business_id: number | null }>();
+
+  return row?.business_id ?? null;
+}
+
+async function readLatestLotBusinessId(
+  ingredientId: number
+): Promise<number | null> {
+  const row = await env.viandas_pro_db
+    .prepare(
+      "SELECT business_id FROM ingredient_lots WHERE ingredient_id = ? ORDER BY id DESC LIMIT 1"
+    )
+    .bind(ingredientId)
+    .first<{ business_id: number | null }>();
+
+  return row?.business_id ?? null;
+}
+
+type IngredientDbSnapshot = {
+  name: string;
+  category: string;
+  unit: string;
+  minStock: number;
+  active: number;
+  businessId: number | null;
+};
+
+async function readIngredientSnapshot(
+  id: number
+): Promise<IngredientDbSnapshot | null> {
+  const row = await env.viandas_pro_db
+    .prepare(
+      "SELECT name, category, unit, min_stock AS minStock, active, business_id AS businessId FROM ingredients WHERE id = ?"
+    )
+    .bind(id)
+    .first<IngredientDbSnapshot>();
+
+  return row ?? null;
+}
+
+describe("API de ingredientes y compras: aislamiento entre negocios (E8.1.3)", () => {
+  it("GET /api/ingredients de A no incluye el ingrediente de B y viceversa", async () => {
+    const b = await seedSecondBusiness();
+
+    const aId = await createIngredient({ name: "Ingrediente de A" });
+    const bId = await createIngredientAs(b.cookie, {
+      name: "Ingrediente de B",
+    });
+
+    const listA = await listIngredientsE2();
+    const listB = await listIngredientsAs(b.cookie);
+
+    expect(listA.map((ingredient) => ingredient.id)).toEqual([aId]);
+    expect(listB.map((ingredient) => ingredient.id)).toEqual([bId]);
+  });
+
+  it("GET /api/purchases de A no incluye las compras de B ni siquiera con ?ingredientId= de B", async () => {
+    const b = await seedSecondBusiness();
+
+    const aId = await createIngredient({ name: "Ingrediente de A" });
+    const bId = await createIngredientAs(b.cookie, {
+      name: "Ingrediente de B",
+    });
+
+    const purchasesA = await api("/api/purchases");
+    expect(purchasesA.status).toBe(200);
+    const bodyA = (await purchasesA.json()) as PurchaseApi[];
+
+    expect(bodyA).toHaveLength(1);
+    expect(bodyA[0].ingredientId).toBe(aId);
+
+    // Filtrar por el id de B con sesión de A no expone datos ajenos: lista vacía.
+    const filterB = await api(`/api/purchases?ingredientId=${bId}`);
+    expect(filterB.status).toBe(200);
+    expect(await filterB.json()).toEqual([]);
+
+    // Control: B sí ve su propia compra.
+    const purchasesB = await apiWithCookie(b.cookie, "/api/purchases");
+    expect(purchasesB.status).toBe(200);
+    const bodyB = (await purchasesB.json()) as PurchaseApi[];
+
+    expect(bodyB).toHaveLength(1);
+    expect(bodyB[0].ingredientId).toBe(bId);
+  });
+
+  it("A y B pueden crear un ingrediente con el mismo nombre; el 409 es solo dentro del negocio", async () => {
+    const b = await seedSecondBusiness();
+    const name = "Pollo homónimo";
+
+    const aId = await createIngredient({ name });
+    const bId = await createIngredientAs(b.cookie, { name });
+
+    expect(bId).not.toBe(aId);
+
+    const duplicateInA = await api("/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ingredientBody({ name })),
+    });
+    expect(duplicateInA.status).toBe(409);
+    expect(await duplicateInA.json()).toEqual({ error: DUPLICATE_ERROR });
+
+    const duplicateInB = await apiWithCookie(b.cookie, "/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ingredientBody({ name })),
+    });
+    expect(duplicateInB.status).toBe(409);
+    expect(await duplicateInB.json()).toEqual({ error: DUPLICATE_ERROR });
+  });
+
+  it("PUT del ingrediente de B con sesión de A responde 404 y no toca la fila de B", async () => {
+    const b = await seedSecondBusiness();
+    const bId = await createIngredientAs(b.cookie, {
+      name: "Solo en B",
+      category: "Carnes",
+      unit: "kg",
+    });
+
+    const before = await readIngredientSnapshot(bId);
+    const countBefore = await countInTable("ingredients");
+
+    const response = await api(`/api/ingredients/${bId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        ingredientBody({
+          name: "Hackeado",
+          category: "Otras",
+          unit: "g",
+          minStock: 99,
+        })
+      ),
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+
+    // La fila de B queda idéntica (nombre, unidad, categoría, stock, estado y
+    // pertenencia) y no se creó ni borró ninguna otra.
+    expect(before).not.toBeNull();
+    expect(before?.businessId).toBe(b.businessId);
+    expect(await readIngredientSnapshot(bId)).toEqual(before);
+    expect(await countInTable("ingredients")).toBe(countBefore);
+  });
+
+  it("DELETE del ingrediente de B con sesión de A responde 404 y no lo borra ni lo desactiva", async () => {
+    const b = await seedSecondBusiness();
+    const bId = await createIngredientAs(b.cookie, { name: "Solo en B" });
+
+    const before = await readIngredientSnapshot(bId);
+    const countBefore = await countInTable("ingredients");
+
+    const response = await api(`/api/ingredients/${bId}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+
+    expect(before?.active).toBe(1);
+    expect(await readIngredientSnapshot(bId)).toEqual(before);
+    expect(await countInTable("ingredients")).toBe(countBefore);
+  });
+
+  it("no existe ruta de detalle GET por id: responde 405 sin exponer el ingrediente ajeno", async () => {
+    const b = await seedSecondBusiness();
+    const bId = await createIngredientAs(b.cookie, { name: "Solo en B" });
+
+    const response = await api(`/api/ingredients/${bId}`);
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+  });
+
+  it("POST /api/ingredients (compra sobre existente) con un ingrediente de B y sesión de A responde 404 sin crear lote", async () => {
+    const b = await seedSecondBusiness();
+    const bId = await createIngredientAs(b.cookie, { name: "Solo en B" });
+
+    const lotsBefore = await countInTable("ingredient_lots");
+    const ingredientsBefore = await countInTable("ingredients");
+
+    const response = await api("/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ingredientId: bId,
+        quantity: 5,
+        totalCost: 45000,
+        purchaseDate: "2026-12-02",
+      }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: "El ingrediente no existe.",
+    });
+    expect(await countInTable("ingredient_lots")).toBe(lotsBefore);
+    expect(await countInTable("ingredients")).toBe(ingredientsBefore);
+  });
+
+  it("POST /api/purchases no es la ruta de compra (GET-only): responde 405 y no escribe", async () => {
+    const b = await seedSecondBusiness();
+    const bId = await createIngredientAs(b.cookie, { name: "Solo en B" });
+
+    const lotsBefore = await countInTable("ingredient_lots");
+
+    const response = await api("/api/purchases", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ingredientId: bId,
+        quantity: 5,
+        totalCost: 45000,
+        purchaseDate: "2026-12-02",
+      }),
+    });
+
+    expect(response.status).toBe(405);
+    expect(await response.json()).toEqual({ error: "Método no permitido." });
+    expect(await countInTable("ingredient_lots")).toBe(lotsBefore);
+  });
+
+  it("las filas creadas por API (ingrediente y lote) nacen con el business_id de la sesión", async () => {
+    const b = await seedSecondBusiness();
+
+    const aId = await createIngredient({ name: "Ingrediente de A" });
+    const bId = await createIngredientAs(b.cookie, {
+      name: "Ingrediente de B",
+    });
+
+    expect(await readIngredientBusinessId(aId)).toBe(TEST_BUSINESS_ID);
+    expect(await readLatestLotBusinessId(aId)).toBe(TEST_BUSINESS_ID);
+    expect(await readIngredientBusinessId(bId)).toBe(b.businessId);
+    expect(await readLatestLotBusinessId(bId)).toBe(b.businessId);
+  });
+
+  it("un businessId/business_id falso en el body es ignorado: la fila nace en el negocio de la sesión", async () => {
+    const b = await seedSecondBusiness();
+
+    const spoofed = await api("/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(
+        ingredientBody({
+          name: "Ingrediente spoof",
+          businessId: b.businessId,
+          business_id: b.businessId,
+        })
+      ),
+    });
+
+    expect(spoofed.status).toBe(201);
+    const spoofedBody = (await spoofed.json()) as { id: number };
+
+    // La fila y su lote nacen en el negocio de la sesión (A), no en el del body.
+    expect(await readIngredientBusinessId(spoofedBody.id)).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(await readLatestLotBusinessId(spoofedBody.id)).toBe(
+      TEST_BUSINESS_ID
+    );
+
+    // Y no aparece en el negocio señalado por el body.
+    const listB = await listIngredientsAs(b.cookie);
+    expect(listB.map((ingredient) => ingredient.id)).not.toContain(
+      spoofedBody.id
+    );
+  });
+
+  it("desactivar el ingrediente de B no afecta al homónimo de A, que sigue visible y usable", async () => {
+    const b = await seedSecondBusiness();
+    const name = "Pollo cruzado";
+
+    const aId = await createIngredient({ name });
+    const bId = await createIngredientAs(b.cookie, { name });
+
+    // El ingrediente de B tiene el lote del alta, así que la baja es lógica.
+    const deactivated = await apiWithCookie(
+      b.cookie,
+      `/api/ingredients/${bId}`,
+      { method: "DELETE" }
+    );
+    expect(deactivated.status).toBe(200);
+    expect(await deactivated.json()).toMatchObject({ deactivated: true });
+
+    const listB = await listIngredientsAs(b.cookie);
+    expect(listB.find((ingredient) => ingredient.id === bId)?.active).toBe(
+      false
+    );
+
+    // El homónimo de A sigue activo y visible para A, y B no se filtra.
+    const listA = await listIngredientsE2();
+    expect(listA.find((ingredient) => ingredient.id === aId)?.active).toBe(
+      true
+    );
+    expect(listA.map((ingredient) => ingredient.id)).not.toContain(bId);
+
+    // A puede seguir comprándolo: el inactivo de B no lo bloquea.
+    const purchase = await api("/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ingredientId: aId,
+        quantity: 3,
+        totalCost: 15000,
+        purchaseDate: "2026-12-03",
+      }),
+    });
+    expect(purchase.status).toBe(201);
+  });
+
+  it("una sesión válida sin negocio responde 403 en rutas de negocio y no escribe", async () => {
+    const cookie = await seedSessionWithoutBusiness();
+
+    const get = await apiWithCookie(cookie, "/api/ingredients");
+    expect(get.status).toBe(403);
+    expect(await get.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    const purchases = await apiWithCookie(cookie, "/api/purchases");
+    expect(purchases.status).toBe(403);
+    expect(await purchases.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    const post = await apiWithCookie(cookie, "/api/ingredients", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ingredientBody()),
+    });
+    expect(post.status).toBe(403);
+    expect(await post.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    expect(await countInTable("ingredients")).toBe(0);
+    expect(await countInTable("ingredient_lots")).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: recetas
+// ---------------------------------------------------------------------------
+//
+// Reutiliza la infraestructura del bloque de ingredientes (arriba):
+// `seedSecondBusiness()` arma el tenant B por SQL y `createIngredientAs()` /
+// `listIngredientsAs()` permiten sembrar datos de B. Acá se agregan los
+// helpers de recetas y se verifica contra HTTP y contra la base.
+
+/** Body mínimo de alta/edición de receta con una sola línea. */
+function recipeBody(
+  name: string,
+  ingredientId: number,
+  quantity = 1,
+  portions = 1
+): Record<string, unknown> {
+  return {
+    name,
+    portions,
+    ingredients: [{ ingredientId, quantity }],
+  };
+}
+
+/** Alta de receta con la cookie indicada; exige 201 y devuelve el id. */
+async function createRecipeAs(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<number> {
+  const response = await apiWithCookie(cookie, "/api/recipes", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  expect(response.status).toBe(201);
+  return ((await response.json()) as { id: number }).id;
+}
+
+async function listRecipesAs(cookie: string): Promise<RecipeListItemApi[]> {
+  const response = await apiWithCookie(cookie, "/api/recipes");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as RecipeListItemApi[];
+}
+
+async function getRecipeAs(
+  cookie: string,
+  id: number
+): Promise<Response> {
+  return apiWithCookie(cookie, `/api/recipes/${id}`);
+}
+
+async function putRecipeAs(
+  cookie: string,
+  id: number,
+  body: unknown
+): Promise<Response> {
+  return apiWithCookie(cookie, `/api/recipes/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+type RecipeDbSnapshot = {
+  name: string;
+  portions: number;
+  active: number;
+  defaultShelfLifeDays: number;
+  businessId: number | null;
+};
+
+async function readRecipeSnapshot(
+  id: number
+): Promise<RecipeDbSnapshot | null> {
+  const row = await env.viandas_pro_db
+    .prepare(
+      `SELECT name, portions, active,
+              default_shelf_life_days AS defaultShelfLifeDays,
+              business_id AS businessId
+         FROM recipes WHERE id = ?`
+    )
+    .bind(id)
+    .first<RecipeDbSnapshot>();
+
+  return row ?? null;
+}
+
+/** `business_id` de cada línea de la receta, en orden de id. */
+async function readRecipeLineBusinessIds(
+  recipeId: number
+): Promise<Array<number | null>> {
+  const result = await env.viandas_pro_db
+    .prepare(
+      "SELECT business_id FROM recipe_ingredients WHERE recipe_id = ? ORDER BY id ASC"
+    )
+    .bind(recipeId)
+    .all<{ business_id: number | null }>();
+
+  return result.results.map((row) => row.business_id);
+}
+
+const MISSING_RECIPE_INGREDIENT_ERROR = "Uno de los ingredientes no existe.";
+
+describe("API de recetas: aislamiento entre negocios (E8.1.3)", () => {
+  it("GET /api/recipes de A no incluye las recetas de B y los costos no se contaminan con lotes ajenos", async () => {
+    const b = await seedSecondBusiness();
+
+    // Homonimia de ingrediente a propósito: A caro-barato distinto para que un
+    // cruce de lotes se note en el costo.
+    const aIngredient = await createIngredient({
+      name: "Pollo costos",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 80000, // 8000 $/kg
+    });
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Pollo costos",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 8000000, // 800000 $/kg
+    });
+
+    const aRecipe = await createRecipe("Receta costos", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta costos", bIngredient, 1, 1)
+    );
+
+    const listA = await listRecipes();
+    const listB = await listRecipesAs(b.cookie);
+
+    expect(listA.map((recipe) => recipe.id)).toEqual([aRecipe]);
+    expect(listB.map((recipe) => recipe.id)).toEqual([bRecipe]);
+
+    // A costea solo con su lote (8000), nunca con el lote caro de B.
+    expect(listA[0].totalCost).toBe(8000);
+    expect(listA[0].costPerPortion).toBe(8000);
+    // B costea solo con el suyo (800000 $/kg × 1 kg).
+    expect(listB[0].totalCost).toBe(800000);
+
+    // El detalle de B leído por B tampoco ve el lote barato de A.
+    const detailB = await getRecipeAs(b.cookie, bRecipe);
+    expect(detailB.status).toBe(200);
+    expect(((await detailB.json()) as RecipeDetailApi).totalCost).toBe(800000);
+  });
+
+  it("GET /api/recipes/:id de B con sesión de A responde 404 y la receta de B queda intacta", async () => {
+    const b = await seedSecondBusiness();
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta de B", bIngredient, 1, 3)
+    );
+
+    const before = await readRecipeSnapshot(bRecipe);
+
+    const response = await api(`/api/recipes/${bRecipe}`);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_RECIPE_ERROR });
+
+    // La fila de B queda idéntica y B sigue viendo su receta.
+    expect(before).not.toBeNull();
+    expect(before?.businessId).toBe(b.businessId);
+    expect(await readRecipeSnapshot(bRecipe)).toEqual(before);
+    expect((await getRecipeAs(b.cookie, bRecipe)).status).toBe(200);
+  });
+
+  it("A y B pueden tener una receta con el mismo nombre; el 409 es solo dentro del negocio", async () => {
+    const b = await seedSecondBusiness();
+    const name = "Guiso homónimo";
+    const aIngredient = await createIngredient({ name: "Ingrediente A" });
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+
+    const aRecipe = await createRecipe(name, 4, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody(name, bIngredient, 1, 4)
+    );
+
+    expect(bRecipe).not.toBe(aRecipe);
+
+    // El duplicado dentro de B da 409. (El duplicado dentro de A ya está
+    // cubierto por los tests E3 preexistentes; no se duplica acá.)
+    const duplicateInB = await apiWithCookie(b.cookie, "/api/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(recipeBody(name, bIngredient, 1, 4)),
+    });
+
+    expect(duplicateInB.status).toBe(409);
+    expect(await duplicateInB.json()).toEqual({
+      error: RECIPE_DUPLICATE_NAME_ERROR,
+    });
+  });
+
+  it("crear una receta en A con un ingrediente de B responde 400 sin crear cabecera ni líneas", async () => {
+    const b = await seedSecondBusiness();
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente de B",
+    });
+
+    const recipesBefore = await countInTable("recipes");
+    const linesBefore = await countInTable("recipe_ingredients");
+
+    const response = await api("/api/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(recipeBody("Receta cruzada", bIngredient)),
+    });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({
+      error: MISSING_RECIPE_INGREDIENT_ERROR,
+    });
+    expect(await countInTable("recipes")).toBe(recipesBefore);
+    expect(await countInTable("recipe_ingredients")).toBe(linesBefore);
+  });
+
+  it("PUT completo de la receta de B con sesión de A responde 404 y no la modifica", async () => {
+    const b = await seedSecondBusiness();
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+    const bIngredient2 = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B dos",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta de B", bIngredient, 1, 2)
+    );
+
+    const before = await readRecipeSnapshot(bRecipe);
+    const linesBefore = await readRecipeLineBusinessIds(bRecipe);
+
+    const response = await putRecipeAs(TEST_SESSION_COOKIE, bRecipe, {
+      name: "Hackeada",
+      portions: 9,
+      ingredients: [{ ingredientId: bIngredient2, quantity: 5 }],
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_RECIPE_ERROR });
+
+    // Nombre, porciones, estado y líneas de B intactos.
+    expect(await readRecipeSnapshot(bRecipe)).toEqual(before);
+    expect(await readRecipeLineBusinessIds(bRecipe)).toEqual(linesBefore);
+  });
+
+  it("DELETE de la receta de B con sesión de A responde 404 y no la desactiva", async () => {
+    const b = await seedSecondBusiness();
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta de B", bIngredient)
+    );
+
+    const before = await readRecipeSnapshot(bRecipe);
+    expect(before?.active).toBe(1);
+
+    const response = await api(`/api/recipes/${bRecipe}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_RECIPE_ERROR });
+    expect(await readRecipeSnapshot(bRecipe)).toEqual(before);
+  });
+
+  it("reactivar la receta de B con sesión de A responde 404 y la deja inactiva", async () => {
+    const b = await seedSecondBusiness();
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta de B", bIngredient)
+    );
+
+    // B la desactiva con su propia sesión.
+    const deactivated = await apiWithCookie(
+      b.cookie,
+      `/api/recipes/${bRecipe}`,
+      { method: "DELETE" }
+    );
+    expect(deactivated.status).toBe(200);
+    expect((await readRecipeSnapshot(bRecipe))?.active).toBe(0);
+
+    const response = await putRecipeAs(TEST_SESSION_COOKIE, bRecipe, {
+      active: true,
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_RECIPE_ERROR });
+    expect((await readRecipeSnapshot(bRecipe))?.active).toBe(0);
+
+    // Control: B sí puede reactivarla.
+    const reactivated = await putRecipeAs(b.cookie, bRecipe, { active: true });
+    expect(reactivated.status).toBe(200);
+    expect((await readRecipeSnapshot(bRecipe))?.active).toBe(1);
+  });
+
+  it("las recetas y líneas creadas por API nacen con el business_id de la sesión", async () => {
+    const b = await seedSecondBusiness();
+    const aIngredient = await createIngredient({ name: "Ingrediente A" });
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B",
+    });
+
+    const aRecipe = await createRecipe("Receta A", 2, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta B", bIngredient, 1, 2)
+    );
+
+    expect((await readRecipeSnapshot(aRecipe))?.businessId).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(await readRecipeLineBusinessIds(aRecipe)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+    expect((await readRecipeSnapshot(bRecipe))?.businessId).toBe(b.businessId);
+    expect(await readRecipeLineBusinessIds(bRecipe)).toEqual([b.businessId]);
+  });
+
+  it("un businessId/business_id falso en el body es ignorado: la receta nace en el negocio de la sesión", async () => {
+    const b = await seedSecondBusiness();
+    const aIngredient = await createIngredient({ name: "Ingrediente A" });
+
+    const spoofed = await api("/api/recipes", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ...recipeBody("Receta spoof", aIngredient),
+        businessId: b.businessId,
+        business_id: b.businessId,
+      }),
+    });
+
+    expect(spoofed.status).toBe(201);
+    const spoofId = ((await spoofed.json()) as { id: number }).id;
+
+    // La cabecera y sus líneas nacen en A, no en el negocio del body.
+    expect((await readRecipeSnapshot(spoofId))?.businessId).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(await readRecipeLineBusinessIds(spoofId)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+
+    // Y no aparece para B.
+    const listB = await listRecipesAs(b.cookie);
+    expect(listB.map((recipe) => recipe.id)).not.toContain(spoofId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: producción y viandas
+// ---------------------------------------------------------------------------
+//
+// Reutiliza la infraestructura de los bloques de ingredientes/recetas:
+// `seedSecondBusiness()` arma el tenant B por SQL, `createIngredientAs()` /
+// `createRecipeAs()` siembran datos de B con su cookie y `insertProductionDirect()`
+// estampa el `business_id` indicado (por defecto el del negocio A). Cada prueba
+// verifica contra HTTP y contra la base.
+
+/** Producción de una sesión explícita: exige 201 y devuelve el cuerpo tipado. */
+async function produceAs(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<ProductionApi> {
+  const response = await apiWithCookie(cookie, "/api/productions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as ProductionApi;
+}
+
+/** POST a /api/productions con una sesión explícita (para casos de error). */
+async function postProductionAs(
+  cookie: string,
+  body: unknown
+): Promise<Response> {
+  return apiWithCookie(cookie, "/api/productions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function listProductionsAs(
+  cookie: string
+): Promise<ProductionListApi[]> {
+  const response = await apiWithCookie(cookie, "/api/productions");
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as ProductionListApi[];
+}
+
+async function listViandasExtendedAs(
+  cookie: string
+): Promise<ViandaWithExpiredApi[]> {
+  const response = await apiWithCookie(
+    cookie,
+    "/api/viandas?includeExpired=true"
+  );
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as ViandaWithExpiredApi[];
+}
+
+async function readProductionBusinessId(id: number): Promise<number | null> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT business_id FROM productions WHERE id = ?")
+    .bind(id)
+    .first<{ business_id: number | null }>();
+
+  return row?.business_id ?? null;
+}
+
+/** `business_id` de cada item de una producción, en orden de id. */
+async function readProductionItemBusinessIds(
+  productionId: number
+): Promise<Array<number | null>> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      "SELECT business_id FROM production_items WHERE production_id = ? ORDER BY id ASC"
+    )
+    .bind(productionId)
+    .all<{ business_id: number | null }>();
+
+  return results.map((row) => row.business_id);
+}
+
+/** `remaining_quantity` de los lotes de un ingrediente en orden FIFO. */
+async function lotRemainings(ingredientId: number): Promise<number[]> {
+  const lots = await lotsInFifoOrder(ingredientId);
+  return lots.map((lot) => lot.remaining_quantity);
+}
+
+describe("API de producción y viandas: aislamiento entre negocios (E8.1.3)", () => {
+  it("producir en A con una receta de B responde 404 y no crea producción, items ni toca lotes", async () => {
+    const b = await seedSecondBusiness();
+
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente de B para producción",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 50000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta de B para producción", bIngredient, 1, 1)
+    );
+
+    const productionsBefore = await countInTable("productions");
+    const itemsBefore = await countInTable("production_items");
+    const bLotsBefore = await lotRemainings(bIngredient);
+
+    // La sesión de A no puede resolver la receta de B: cae en "no existe".
+    const response = await postProduction({
+      recipeId: bRecipe,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_RECIPE_ERROR });
+
+    // Nada se escribió en ningún negocio y el lote de B queda intacto.
+    expect(await countInTable("productions")).toBe(productionsBefore);
+    expect(await countInTable("production_items")).toBe(itemsBefore);
+    expect(await lotRemainings(bIngredient)).toEqual(bLotsBefore);
+
+    // Control: la receta de B sigue existiendo y siendo visible para B.
+    expect((await getRecipeAs(b.cookie, bRecipe)).status).toBe(200);
+  });
+
+  it("producir en A consume solo lotes de A y costea con sus costos, no con el homónimo de B", async () => {
+    const b = await seedSecondBusiness();
+    const sharedName = "Pollo FIFO cruzado";
+
+    // Homonimia de ingrediente a propósito, con costos muy distintos para que
+    // un cruce de lotes se note en el snapshot de costo.
+    const aIngredient = await createIngredient({
+      name: sharedName,
+      quantity: 10,
+      unit: "kg",
+      totalCost: 100000, // 10000 $/kg
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: sharedName,
+      quantity: 10,
+      unit: "kg",
+      totalCost: 20000, // 2000 $/kg
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+
+    const aRecipe = await createRecipe("Receta FIFO cruzada", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+
+    const bLotIdsBefore = (await lotsInFifoOrder(bIngredient)).map(
+      (lot) => lot.id
+    );
+    const bLotsBefore = await lotRemainings(bIngredient);
+
+    const created = await produce({
+      recipeId: aRecipe,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    // El costo snapshot sale solo del lote de A (1 kg × 10000), nunca de B.
+    expect(created.production.totalCost).toBe(10000);
+    expect(created.production.costPerPortion).toBe(10000);
+
+    // Se consumió 1 kg del lote de A; el lote de B queda idéntico.
+    expect(await lotRemainings(aIngredient)).toEqual([9]);
+    expect((await lotsInFifoOrder(bIngredient)).map((lot) => lot.id)).toEqual(
+      bLotIdsBefore
+    );
+    expect(await lotRemainings(bIngredient)).toEqual(bLotsBefore);
+
+    // El item apunta a un lote de A y estampa el costo de A.
+    const items = await itemsOfProduction(created.production.id);
+    expect(items).toHaveLength(1);
+    const aLotIds = (await lotsInFifoOrder(aIngredient)).map((lot) => lot.id);
+    expect(aLotIds).toContain(items[0].lot_id);
+    expect(items[0].unit_cost).toBe(10000);
+  });
+
+  it("un faltante propio no se cubre con stock de B: 409 con details de A y sin escrituras", async () => {
+    const b = await seedSecondBusiness();
+    const sharedName = "Ensalada cruzada";
+
+    const aIngredient = await createIngredient({
+      name: sharedName,
+      quantity: 1,
+      unit: "kg",
+      totalCost: 10000, // stock propio: 1 kg
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    // B tiene sobra del homónimo: no debe servir para cubrir el faltante de A.
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: sharedName,
+      quantity: 100,
+      unit: "kg",
+      totalCost: 100000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+
+    const aRecipe = await createRecipe("Receta ensalada cruzada", 1, [
+      { ingredientId: aIngredient, quantity: 2 }, // necesita 2 kg, A tiene 1
+    ]);
+
+    const productionsBefore = await countInTable("productions");
+    const itemsBefore = await countInTable("production_items");
+    const aLotsBefore = await lotRemainings(aIngredient);
+    const bLotsBefore = await lotRemainings(bIngredient);
+
+    const response = await postProduction({
+      recipeId: aRecipe,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+
+    expect(response.status).toBe(409);
+    const body = (await response.json()) as {
+      error: string;
+      details: Array<{
+        ingredientId: number;
+        ingredientName: string;
+        required: number;
+        available: number;
+        missing: number;
+      }>;
+    };
+
+    expect(body.error).toBe(INSUFFICIENT_STOCK_ERROR);
+    // El faltante refiere al ingrediente de A: su `available` es 1 (stock
+    // propio), no 101 (si se hubiera filtrado el stock de B).
+    expect(body.details).toEqual([
+      {
+        ingredientId: aIngredient,
+        ingredientName: sharedName,
+        required: 2,
+        available: 1,
+        missing: 1,
+      },
+    ]);
+
+    // No se escribe nada y los saldos de ambos negocios quedan intactos.
+    expect(await countInTable("productions")).toBe(productionsBefore);
+    expect(await countInTable("production_items")).toBe(itemsBefore);
+    expect(await lotRemainings(aIngredient)).toEqual(aLotsBefore);
+    expect(await lotRemainings(bIngredient)).toEqual(bLotsBefore);
+  });
+
+  it("GET /api/productions y /api/viandas de A no incluyen filas de B; la vencida propia solo sale con el flag", async () => {
+    const b = await seedSecondBusiness();
+
+    // A: receta propia (por API) + una producción vigente y una vencida por SQL.
+    const aIngredient = await createIngredient({
+      name: "Ingrediente A viandas",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 80000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const aRecipe = await createRecipe("Receta A viandas", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+
+    const aCurrent = await insertProductionDirect({
+      recipeId: aRecipe,
+      portions: 3,
+      remainingPortions: 3,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 300,
+      costPerPortion: 100,
+    });
+    const aExpired = await insertProductionDirect({
+      recipeId: aRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2020-01-01T12:00:00.000Z",
+      expirationDate: "2020-01-01",
+      totalCost: 200,
+      costPerPortion: 100,
+    });
+
+    // B: receta propia (por API) + una producción vigente y una vencida por SQL.
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente B viandas",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 50000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta B viandas", bIngredient, 1, 1)
+    );
+
+    const bExpired = await insertProductionDirect({
+      recipeId: bRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2020-01-01T12:00:00.000Z",
+      expirationDate: "2020-01-01",
+      totalCost: 500,
+      costPerPortion: 100,
+      businessId: b.businessId,
+    });
+    const bCurrent = await insertProductionDirect({
+      recipeId: bRecipe,
+      portions: 4,
+      remainingPortions: 4,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 400,
+      costPerPortion: 100,
+      businessId: b.businessId,
+    });
+
+    // Historial de A: ve sus dos producciones y ninguna de B.
+    const historyA = await listProductions();
+    const historyIds = historyA.map((production) => production.id);
+    expect(historyIds).toEqual(expect.arrayContaining([aCurrent, aExpired]));
+    expect(historyIds).not.toContain(bExpired);
+    expect(historyIds).not.toContain(bCurrent);
+
+    // Stock vendible de A sin flag: solo la producción vigente propia. La
+    // vencida propia y todo lo de B quedan afuera.
+    const viandasA = await listViandas();
+    expect(viandasA.map((vianda) => vianda.id)).toEqual([aCurrent]);
+
+    // Con includeExpired: la vigente + la vencida propia marcada `expired`; la
+    // vencida ajena no aparece en ninguna variante.
+    const viandasExtendedA = await listViandasExtended();
+    const extendedIds = viandasExtendedA.map((vianda) => vianda.id);
+    expect(extendedIds).toEqual(expect.arrayContaining([aCurrent, aExpired]));
+    expect(extendedIds).not.toContain(bExpired);
+    expect(extendedIds).not.toContain(bCurrent);
+    expect(viandasExtendedA.find((v) => v.id === aExpired)?.expired).toBe(true);
+    expect(viandasExtendedA.find((v) => v.id === aCurrent)?.expired).toBe(false);
+
+    // Control: B sí ve las propias producciones y viandas.
+    const historyB = await listProductionsAs(b.cookie);
+    expect(historyB.map((production) => production.id)).toEqual(
+      expect.arrayContaining([bExpired, bCurrent])
+    );
+    const viandasExtendedB = await listViandasExtendedAs(b.cookie);
+    expect(viandasExtendedB.map((vianda) => vianda.id)).toEqual(
+      expect.arrayContaining([bExpired, bCurrent])
+    );
+  });
+
+  it("las producciones e items creados por API nacen con el business_id de su sesión (A y B)", async () => {
+    const b = await seedSecondBusiness();
+
+    // A produce con su sesión: cabecera e items quedan en A.
+    const aScenario = await createSingleLotScenario("Receta sesión A");
+    const aProduced = await produce({
+      recipeId: aScenario.recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(await readProductionBusinessId(aProduced.production.id)).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(
+      await readProductionItemBusinessIds(aProduced.production.id)
+    ).toEqual([TEST_BUSINESS_ID]);
+
+    // B produce con su propia sesión: cabecera e items quedan en B.
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente sesión B",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 50000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Receta sesión B", bIngredient, 1, 1)
+    );
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bRecipe,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+    });
+    expect(await readProductionBusinessId(bProduced.production.id)).toBe(
+      b.businessId
+    );
+    expect(
+      await readProductionItemBusinessIds(bProduced.production.id)
+    ).toEqual([b.businessId]);
+  });
+
+  it("un businessId/business_id falso en el body es ignorado al producir: la fila nace en el negocio de la sesión", async () => {
+    const b = await seedSecondBusiness();
+    const { recipeId } = await createSingleLotScenario("Receta spoof producción");
+
+    const spoofed = await postProductionAs(TEST_SESSION_COOKIE, {
+      recipeId,
+      portions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      businessId: b.businessId,
+      business_id: b.businessId,
+    });
+
+    expect(spoofed.status).toBe(201);
+    const spoofId = ((await spoofed.json()) as ProductionApi).production.id;
+
+    // La producción y sus items nacen en A, no en el negocio del body.
+    expect(await readProductionBusinessId(spoofId)).toBe(TEST_BUSINESS_ID);
+    expect(await readProductionItemBusinessIds(spoofId)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+
+    // Y no aparece en el historial de B.
+    const historyB = await listProductionsAs(b.cookie);
+    expect(historyB.map((production) => production.id)).not.toContain(spoofId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: descartes
+// ---------------------------------------------------------------------------
+//
+// Reutiliza la infraestructura de los bloques anteriores (`seedSecondBusiness()`,
+// `createIngredientAs()`, `createRecipeAs()`, `produceAs()`, `lotStockById()`,
+// `productionRow()`). Los helpers `*As` de este bloque mandan la cookie del
+// tenant indicado; `insertDiscardDirect()` acepta `businessId` (default A).
+
+/** Escenario mínimo para un tenant explícito (mismo que `createSingleLotScenario`). */
+async function createSingleLotScenarioAs(
+  cookie: string,
+  name: string
+): Promise<{ ingredientId: number; recipeId: number }> {
+  const ingredientId = await createIngredientAs(cookie, {
+    name,
+    quantity: 5,
+    totalCost: 10000,
+    purchaseDate: "2026-11-01",
+    expirationDate: "2099-12-31",
+  });
+
+  const recipeId = await createRecipeAs(
+    cookie,
+    recipeBody(name, ingredientId, 1, 1)
+  );
+
+  return { ingredientId, recipeId };
+}
+
+/** POST /api/discards con una sesión explícita (para casos de éxito y error). */
+async function postDiscardAs(
+  cookie: string,
+  body: unknown
+): Promise<Response> {
+  return apiWithCookie(cookie, "/api/discards", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function discardViandaAs(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<DiscardCreateApi> {
+  const response = await postDiscardAs(cookie, body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as DiscardCreateApi;
+}
+
+async function discardIngredientAs(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<IngredientDiscardCreateApi> {
+  const response = await postDiscardAs(cookie, body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as IngredientDiscardCreateApi;
+}
+
+async function listDiscardsAs(
+  cookie: string,
+  query = ""
+): Promise<DiscardHistoryApi[]> {
+  const response = await apiWithCookie(cookie, `/api/discards${query}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as DiscardHistoryApi[];
+}
+
+async function readDiscardBusinessId(id: number): Promise<number | null> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT business_id FROM discards WHERE id = ?")
+    .bind(id)
+    .first<{ business_id: number | null }>();
+
+  return row?.business_id ?? null;
+}
+
+describe("API de descartes: aislamiento entre negocios (E8.1.3)", () => {
+  it("GET /api/discards de A no incluye descartes de B, ni con filtros itemType/from/to que cruzan", async () => {
+    const b = await seedSecondBusiness();
+
+    // A: un descarte de ingrediente propio.
+    const aScenario = await createSingleLotScenario("Ingrediente A descarte");
+    const aLotId = (await lotsInFifoOrder(aScenario.ingredientId))[0].id;
+    const aDiscard = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId: aScenario.ingredientId,
+      lotId: aLotId,
+      quantity: 1,
+      reason: "Se humedeció",
+      discardedAt: "2026-12-10T12:00:00.000Z",
+    });
+
+    // B: un descarte de ingrediente y otro de vianda.
+    const bScenario = await createSingleLotScenarioAs(
+      b.cookie,
+      "Ingrediente B descarte"
+    );
+    const bLotId = (await lotsInFifoOrder(bScenario.ingredientId))[0].id;
+    const bIngredientDiscard = await discardIngredientAs(b.cookie, {
+      itemType: "ingredient",
+      ingredientId: bScenario.ingredientId,
+      lotId: bLotId,
+      quantity: 1,
+      reason: "Se humedeció B",
+      discardedAt: "2026-12-10T13:00:00.000Z",
+    });
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bViandaDiscard = await discardViandaAs(b.cookie, {
+      itemType: "vianda",
+      productionId: bProduced.production.id,
+      quantity: 1,
+      reason: "Se rompió",
+      discardedAt: "2026-12-10T14:00:00.000Z",
+    });
+
+    // A solo ve el suyo, con y sin filtros que incluirían los de B.
+    expect((await listDiscardsApi()).map((discard) => discard.id)).toEqual([
+      aDiscard.discard.id,
+    ]);
+    expect(
+      (await listDiscardsApi("?itemType=ingredient")).map(
+        (discard) => discard.id
+      )
+    ).toEqual([aDiscard.discard.id]);
+    expect(
+      (await listDiscardsApi("?itemType=vianda")).map((discard) => discard.id)
+    ).toEqual([]);
+    expect(
+      (
+        await listDiscardsApi("?from=2026-12-01&to=2026-12-31")
+      ).map((discard) => discard.id)
+    ).toEqual([aDiscard.discard.id]);
+
+    // B ve los suyos y nunca el de A.
+    const listB = (await listDiscardsAs(b.cookie)).map(
+      (discard) => discard.id
+    );
+    expect([...listB].sort()).toEqual(
+      [bIngredientDiscard.discard.id, bViandaDiscard.discard.id].sort()
+    );
+    expect(listB).not.toContain(aDiscard.discard.id);
+    expect(
+      (
+        await listDiscardsAs(b.cookie, "?itemType=vianda")
+      ).map((discard) => discard.id)
+    ).toEqual([bViandaDiscard.discard.id]);
+  });
+
+  it("descartar una vianda de B con sesión de A responde 404 y no crea fila ni descuenta stock de B", async () => {
+    const b = await seedSecondBusiness();
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Vianda B ajena");
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bProductionId = bProduced.production.id;
+
+    const discardsBefore = await countInTable("discards");
+    const remainingBefore = (await productionRow(bProductionId))
+      ?.remaining_portions;
+
+    const response = await postDiscardAs(TEST_SESSION_COOKIE, {
+      itemType: "vianda",
+      productionId: bProductionId,
+      quantity: 1,
+      reason: "Vencido",
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: MISSING_DISCARD_PRODUCTION_ERROR,
+    });
+
+    expect(await countInTable("discards")).toBe(discardsBefore);
+    expect(remainingBefore).toBe(2);
+    expect((await productionRow(bProductionId))?.remaining_portions).toBe(
+      remainingBefore
+    );
+  });
+
+  it("descartar un ingrediente o un lote de B con sesión de A responde 404 sin escribir ni descontar stock ajeno", async () => {
+    const b = await seedSecondBusiness();
+
+    const aIngredient = await createIngredient({
+      name: "Ingrediente propio A",
+      quantity: 5,
+      totalCost: 10000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const aLotId = (await lotsInFifoOrder(aIngredient))[0].id;
+
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Ingrediente ajeno B",
+      quantity: 5,
+      totalCost: 20000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bLotId = (await lotsInFifoOrder(bIngredient))[0].id;
+
+    const discardsBefore = await countInTable("discards");
+    const aLotBefore = await lotStockById(aIngredient, aLotId);
+    const bLotBefore = await lotStockById(bIngredient, bLotId);
+
+    // (a) Ingrediente y lote de B desde A → ingrediente inexistente.
+    const foreignIngredient = await postDiscardAs(TEST_SESSION_COOKIE, {
+      itemType: "ingredient",
+      ingredientId: bIngredient,
+      lotId: bLotId,
+      quantity: 1,
+      reason: "Ajeno",
+    });
+    expect(foreignIngredient.status).toBe(404);
+    expect(await foreignIngredient.json()).toEqual({
+      error: MISSING_DISCARD_INGREDIENT_ERROR,
+    });
+
+    // (b) Ingrediente propio de A con lote de B → lote inexistente.
+    const foreignLot = await postDiscardAs(TEST_SESSION_COOKIE, {
+      itemType: "ingredient",
+      ingredientId: aIngredient,
+      lotId: bLotId,
+      quantity: 1,
+      reason: "Ajeno",
+    });
+    expect(foreignLot.status).toBe(404);
+    expect(await foreignLot.json()).toEqual({
+      error: MISSING_DISCARD_LOT_ERROR,
+    });
+
+    // (c) Ingrediente de B con lote propio de A: el ingrediente se valida primero.
+    const foreignIngredientOwnLot = await postDiscardAs(
+      TEST_SESSION_COOKIE,
+      {
+        itemType: "ingredient",
+        ingredientId: bIngredient,
+        lotId: aLotId,
+        quantity: 1,
+        reason: "Ajeno",
+      }
+    );
+    expect(foreignIngredientOwnLot.status).toBe(404);
+    expect(await foreignIngredientOwnLot.json()).toEqual({
+      error: MISSING_DISCARD_INGREDIENT_ERROR,
+    });
+
+    // Ninguna fila escrita y ningún lote descontado.
+    expect(await countInTable("discards")).toBe(discardsBefore);
+    expect(await lotStockById(aIngredient, aLotId)).toEqual(aLotBefore);
+    expect(await lotStockById(bIngredient, bLotId)).toEqual(bLotBefore);
+  });
+
+  it("descartar vianda e ingrediente propios en A deja intacto el stock de B", async () => {
+    const b = await seedSecondBusiness();
+
+    const aScenario = await createSingleLotScenario("Escenario A propio");
+    const aProduced = await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const aLotId = (await lotsInFifoOrder(aScenario.ingredientId))[0].id;
+
+    const bScenario = await createSingleLotScenarioAs(
+      b.cookie,
+      "Escenario B intacto"
+    );
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 3,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bLotId = (await lotsInFifoOrder(bScenario.ingredientId))[0].id;
+
+    const bRemainingBefore = (await productionRow(bProduced.production.id))
+      ?.remaining_portions;
+    const bLotBefore = await lotStockById(bScenario.ingredientId, bLotId);
+
+    await discardVianda({
+      itemType: "vianda",
+      productionId: aProduced.production.id,
+      quantity: 1,
+      reason: "Vencido",
+    });
+    await discardIngredient({
+      itemType: "ingredient",
+      ingredientId: aScenario.ingredientId,
+      lotId: aLotId,
+      quantity: 1,
+      reason: "Vencido",
+    });
+
+    // B no cambió en nada.
+    expect((await productionRow(bProduced.production.id))?.remaining_portions).toBe(
+      bRemainingBefore
+    );
+    expect(await lotStockById(bScenario.ingredientId, bLotId)).toEqual(
+      bLotBefore
+    );
+
+    // Sanity: el descarte propio sí descontó stock de A.
+    expect((await productionRow(aProduced.production.id))?.remaining_portions).toBe(
+      1
+    );
+  });
+
+  it("los descartes creados por API (vianda e ingrediente) nacen con el business_id de la sesión (A y B)", async () => {
+    const b = await seedSecondBusiness();
+
+    const aScenario = await createSingleLotScenario("Business id A");
+    const aProduced = await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const aLotId = (await lotsInFifoOrder(aScenario.ingredientId))[0].id;
+    const aViandaDiscard = await discardVianda({
+      itemType: "vianda",
+      productionId: aProduced.production.id,
+      quantity: 1,
+      reason: "A",
+    });
+    const aIngredientDiscard = await discardIngredient({
+      itemType: "ingredient",
+      ingredientId: aScenario.ingredientId,
+      lotId: aLotId,
+      quantity: 1,
+      reason: "A",
+    });
+
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Business id B");
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bLotId = (await lotsInFifoOrder(bScenario.ingredientId))[0].id;
+    const bViandaDiscard = await discardViandaAs(b.cookie, {
+      itemType: "vianda",
+      productionId: bProduced.production.id,
+      quantity: 1,
+      reason: "B",
+    });
+    const bIngredientDiscard = await discardIngredientAs(b.cookie, {
+      itemType: "ingredient",
+      ingredientId: bScenario.ingredientId,
+      lotId: bLotId,
+      quantity: 1,
+      reason: "B",
+    });
+
+    expect(await readDiscardBusinessId(aViandaDiscard.discard.id)).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(await readDiscardBusinessId(aIngredientDiscard.discard.id)).toBe(
+      TEST_BUSINESS_ID
+    );
+    expect(await readDiscardBusinessId(bViandaDiscard.discard.id)).toBe(
+      b.businessId
+    );
+    expect(await readDiscardBusinessId(bIngredientDiscard.discard.id)).toBe(
+      b.businessId
+    );
+  });
+
+  it("un businessId/business_id falso en el body es ignorado: el descarte nace en el negocio de la sesión", async () => {
+    const b = await seedSecondBusiness();
+    const aScenario = await createSingleLotScenario("Spoof A");
+    const aProduced = await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    const spoofed = await postDiscardAs(TEST_SESSION_COOKIE, {
+      itemType: "vianda",
+      productionId: aProduced.production.id,
+      quantity: 1,
+      reason: "Spoof",
+      businessId: b.businessId,
+      business_id: b.businessId,
+    });
+
+    expect(spoofed.status).toBe(201);
+    const spoofId = ((await spoofed.json()) as DiscardCreateApi).discard.id;
+
+    // Nace en A, no en el negocio del body.
+    expect(await readDiscardBusinessId(spoofId)).toBe(TEST_BUSINESS_ID);
+
+    // Aparece en el historial de A y no en el de B.
+    expect((await listDiscardsApi()).map((discard) => discard.id)).toContain(
+      spoofId
+    );
+    expect(
+      (await listDiscardsAs(b.cookie)).map((discard) => discard.id)
+    ).not.toContain(spoofId);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: ventas
+// ---------------------------------------------------------------------------
+//
+// Reutiliza la infraestructura de los pasos anteriores (`seedSecondBusiness()`,
+// `createSingleLotScenarioAs()`, `produceAs()`, `createIngredientAs()`,
+// `createRecipeAs()`, `productionRow()`, `saleRow()`, `linesOfSale()`,
+// `componentsOfLine()`). Los helpers `*As` mandan la cookie del tenant indicado.
+
+/** POST /api/sales con una sesión explícita (éxito o error). */
+async function postSaleAs(cookie: string, body: unknown): Promise<Response> {
+  return apiWithCookie(cookie, "/api/sales", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+}
+
+async function sellViandaAs(
+  cookie: string,
+  body: Record<string, unknown>
+): Promise<SaleCreateApi> {
+  const response = await postSaleAs(cookie, body);
+
+  expect(response.status).toBe(201);
+
+  return (await response.json()) as SaleCreateApi;
+}
+
+async function listSalesAs(
+  cookie: string,
+  query = ""
+): Promise<SaleListApi[]> {
+  const response = await apiWithCookie(cookie, `/api/sales${query}`);
+
+  expect(response.status).toBe(200);
+  return (await response.json()) as SaleListApi[];
+}
+
+async function getSaleDetailAs(
+  cookie: string,
+  id: number
+): Promise<Response> {
+  return apiWithCookie(cookie, `/api/sales/${id}`);
+}
+
+async function readSaleBusinessId(id: number): Promise<number | null> {
+  const row = await env.viandas_pro_db
+    .prepare("SELECT business_id FROM sales WHERE id = ?")
+    .bind(id)
+    .first<{ business_id: number | null }>();
+
+  return row?.business_id ?? null;
+}
+
+async function readSaleLineBusinessIds(
+  saleId: number
+): Promise<Array<number | null>> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      "SELECT business_id FROM sale_lines WHERE sale_id = ? ORDER BY id ASC"
+    )
+    .bind(saleId)
+    .all<{ business_id: number | null }>();
+
+  return results.map((row) => row.business_id);
+}
+
+async function readSaleComponentBusinessIds(
+  saleId: number
+): Promise<Array<number | null>> {
+  const { results } = await env.viandas_pro_db
+    .prepare(
+      `SELECT c.business_id AS business_id
+         FROM sale_line_components AS c
+         JOIN sale_lines AS l ON l.id = c.sale_line_id
+        WHERE l.sale_id = ?
+        ORDER BY c.id ASC`
+    )
+    .bind(saleId)
+    .all<{ business_id: number | null }>();
+
+  return results.map((row) => row.business_id);
+}
+
+describe("API de ventas: aislamiento entre negocios (E8.1.3)", () => {
+  it("GET /api/sales de A no incluye ventas de B, ni con filtros from/to que cubren a ambas", async () => {
+    const b = await seedSecondBusiness();
+
+    // A: producción + venta propias.
+    const aScenario = await createSingleLotScenario("Listado A");
+    await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const aSale = await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aScenario.recipeId, quantity: 1, unitPrice: 5000 },
+      ],
+    });
+
+    // B: producción + venta propias.
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Listado B");
+    await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bSale = await sellViandaAs(b.cookie, {
+      soldAt: "2026-12-10T13:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: bScenario.recipeId, quantity: 1, unitPrice: 6000 },
+      ],
+    });
+
+    // A solo ve la suya, con y sin filtro que incluiría a B.
+    expect((await listSalesApi()).map((sale) => sale.id)).toEqual([
+      aSale.sale.id,
+    ]);
+    expect(
+      (await listSalesApi("?from=2026-12-01&to=2026-12-31")).map(
+        (sale) => sale.id
+      )
+    ).toEqual([aSale.sale.id]);
+
+    // B ve la suya y nunca la de A.
+    expect((await listSalesAs(b.cookie)).map((sale) => sale.id)).toEqual([
+      bSale.sale.id,
+    ]);
+    expect(
+      (await listSalesAs(b.cookie, "?from=2026-12-01&to=2026-12-31")).map(
+        (sale) => sale.id
+      )
+    ).toEqual([bSale.sale.id]);
+  });
+
+  it("GET /api/sales/:id de una venta de B con sesión de A responde 404 y deja la venta, líneas y componentes intactos", async () => {
+    const b = await seedSecondBusiness();
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Detalle B");
+    await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bSale = await sellViandaAs(b.cookie, {
+      soldAt: "2026-12-10T13:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: bScenario.recipeId, quantity: 1, unitPrice: 6000 },
+      ],
+    });
+    const bSaleId = bSale.sale.id;
+
+    const beforeSale = await saleRow(bSaleId);
+    const beforeLines = await linesOfSale(bSaleId);
+    const beforeComponents: SaleComponentDbRow[][] = [];
+    for (const line of beforeLines) {
+      beforeComponents.push(await componentsOfLine(line.id));
+    }
+
+    const response = await getSaleDetailAs(TEST_SESSION_COOKIE, bSaleId);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: MISSING_SALE_ERROR });
+
+    const afterComponents: SaleComponentDbRow[][] = [];
+    const afterLines = await linesOfSale(bSaleId);
+    for (const line of afterLines) {
+      afterComponents.push(await componentsOfLine(line.id));
+    }
+
+    expect(await saleRow(bSaleId)).toEqual(beforeSale);
+    expect(afterLines).toEqual(beforeLines);
+    expect(afterComponents).toEqual(beforeComponents);
+  });
+
+  it("vender en A consume solo producciones de A y costea con sus costos, no con la variedad homónima de B", async () => {
+    const b = await seedSecondBusiness();
+
+    // A: 2000 $/porción (lote 10 kg a 20000, receta 1 kg / 1 porción).
+    const aScenario = await createSingleLotScenario("Variedad homónima");
+    const aProduced = await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const aProductionId = aProduced.production.id;
+
+    // B: misma variedad por nombre, costo distinto (10000 $/porción).
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Variedad homónima",
+      quantity: 10,
+      totalCost: 100000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Variedad homónima", bIngredient, 1, 1)
+    );
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bRecipe,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bProductionId = bProduced.production.id;
+
+    const sale = await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aScenario.recipeId, quantity: 1, unitPrice: 5000 },
+      ],
+    });
+
+    // El costo snapshot es el de A (2000), no el de B (10000).
+    expect(sale.sale.totalCost).toBe(2000);
+
+    const [component] = await componentsOfLine(sale.sale.lines[0].id);
+    expect(component.production_id).toBe(aProductionId);
+    expect(component.unit_cost).toBe(2000);
+
+    // A bajó su saldo; B queda intacto.
+    expect((await productionRow(aProductionId))?.remaining_portions).toBe(1);
+    expect((await productionRow(bProductionId))?.remaining_portions).toBe(2);
+  });
+
+  it("un faltante de A no se cubre con stock de B: 409 con details propios y cero escrituras", async () => {
+    const b = await seedSecondBusiness();
+
+    // A: solo 1 porción disponible.
+    const aIngredient = await createIngredient({
+      name: "Escaso",
+      quantity: 1,
+      totalCost: 5000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const aRecipe = await createRecipe("Escaso", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    const aProduced = await produce({
+      recipeId: aRecipe,
+      portions: 1,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    // B: misma variedad por nombre con sobra (5 porciones).
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Escaso",
+      quantity: 10,
+      totalCost: 100000,
+      purchaseDate: "2026-11-01",
+      expirationDate: "2099-12-31",
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Escaso", bIngredient, 1, 1)
+    );
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bRecipe,
+      portions: 5,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    const salesBefore = await countInTable("sales");
+    const linesBefore = await countInTable("sale_lines");
+    const componentsBefore = await countInTable("sale_line_components");
+
+    const response = await postSaleAs(TEST_SESSION_COOKIE, {
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [{ kind: "vianda", recipeId: aRecipe, quantity: 3, unitPrice: 5000 }],
+    });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({
+      error: INSUFFICIENT_VIANDAS_ERROR,
+      details: [
+        {
+          recipeId: aRecipe,
+          recipeName: "Escaso",
+          requested: 3,
+          // `available` es solo lo de A (1), no la suma con B.
+          available: 1,
+          missing: 2,
+        },
+      ],
+    });
+
+    expect(await countInTable("sales")).toBe(salesBefore);
+    expect(await countInTable("sale_lines")).toBe(linesBefore);
+    expect(await countInTable("sale_line_components")).toBe(componentsBefore);
+    expect((await productionRow(aProduced.production.id))?.remaining_portions).toBe(
+      1
+    );
+    expect((await productionRow(bProduced.production.id))?.remaining_portions).toBe(
+      5
+    );
+  });
+
+  it("un pack en A que incluye una variedad de B responde 404 de variedad inexistente sin escribir ni descontar", async () => {
+    const b = await seedSecondBusiness();
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Variedad piedra");
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    const salesBefore = await countInTable("sales");
+    const linesBefore = await countInTable("sale_lines");
+    const componentsBefore = await countInTable("sale_line_components");
+
+    const response = await postSaleAs(TEST_SESSION_COOKIE, {
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 9000,
+          components: [{ recipeId: bScenario.recipeId, quantity: 1 }],
+        },
+      ],
+    });
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({
+      error: MISSING_SALE_RECIPE_ERROR,
+    });
+
+    expect(await countInTable("sales")).toBe(salesBefore);
+    expect(await countInTable("sale_lines")).toBe(linesBefore);
+    expect(await countInTable("sale_line_components")).toBe(componentsBefore);
+    expect((await productionRow(bProduced.production.id))?.remaining_portions).toBe(
+      2
+    );
+  });
+
+  it("la venta, sus líneas y sus componentes creados por API nacen con el business_id de la sesión (A y B)", async () => {
+    const b = await seedSecondBusiness();
+
+    const aScenario = await createSingleLotScenario("Business id venta A");
+    await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const aSale = await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aScenario.recipeId, quantity: 1, unitPrice: 5000 },
+      ],
+    });
+
+    const bScenario = await createSingleLotScenarioAs(b.cookie, "Business id venta B");
+    await produceAs(b.cookie, {
+      recipeId: bScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+    const bSale = await sellViandaAs(b.cookie, {
+      soldAt: "2026-12-10T13:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: bScenario.recipeId, quantity: 1, unitPrice: 6000 },
+      ],
+    });
+
+    expect(await readSaleBusinessId(aSale.sale.id)).toBe(TEST_BUSINESS_ID);
+    expect(await readSaleLineBusinessIds(aSale.sale.id)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+    expect(await readSaleComponentBusinessIds(aSale.sale.id)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+
+    expect(await readSaleBusinessId(bSale.sale.id)).toBe(b.businessId);
+    expect(await readSaleLineBusinessIds(bSale.sale.id)).toEqual([
+      b.businessId,
+    ]);
+    expect(await readSaleComponentBusinessIds(bSale.sale.id)).toEqual([
+      b.businessId,
+    ]);
+  });
+
+  it("un businessId/business_id falso en el body es ignorado: la venta nace en el negocio de la sesión", async () => {
+    const b = await seedSecondBusiness();
+    const aScenario = await createSingleLotScenario("Spoof venta");
+    await produce({
+      recipeId: aScenario.recipeId,
+      portions: 2,
+      producedAt: "2026-12-09T12:00:00.000Z",
+    });
+
+    const spoofed = await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aScenario.recipeId, quantity: 1, unitPrice: 5000 },
+      ],
+      businessId: b.businessId,
+      business_id: b.businessId,
+    });
+
+    const spoofId = spoofed.sale.id;
+
+    // Las tres tablas quedan en A, no en el negocio del body.
+    expect(await readSaleBusinessId(spoofId)).toBe(TEST_BUSINESS_ID);
+    expect(await readSaleLineBusinessIds(spoofId)).toEqual([TEST_BUSINESS_ID]);
+    expect(await readSaleComponentBusinessIds(spoofId)).toEqual([
+      TEST_BUSINESS_ID,
+    ]);
+
+    // Aparece en el listado de A y no en el de B.
+    expect((await listSalesApi()).map((sale) => sale.id)).toContain(spoofId);
+    expect((await listSalesAs(b.cookie)).map((sale) => sale.id)).not.toContain(
+      spoofId
+    );
+  });
+
+  it("una sesión válida sin negocio responde 403 en rutas de ventas y no crea nada", async () => {
+    const cookie = await seedSessionWithoutBusiness();
+
+    const list = await apiWithCookie(cookie, "/api/sales");
+    expect(list.status).toBe(403);
+    expect(await list.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    const detail = await apiWithCookie(cookie, "/api/sales/1");
+    expect(detail.status).toBe(403);
+    expect(await detail.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    const post = await apiWithCookie(cookie, "/api/sales", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        lines: [{ kind: "vianda", recipeId: 1, quantity: 1, unitPrice: 100 }],
+      }),
+    });
+    expect(post.status).toBe(403);
+    expect(await post.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
+
+    expect(await countInTable("sales")).toBe(0);
+    expect(await countInTable("sale_lines")).toBe(0);
+    expect(await countInTable("sale_line_components")).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// E8.1.3 — aislamiento entre negocios: dashboard
+// ---------------------------------------------------------------------------
+//
+// Reutiliza `seedSecondBusiness()`, los helpers `*As` de los pasos anteriores
+// (`createIngredientAs()`, `createRecipeAs()`, `produceAs()`, `sellViandaAs()`,
+// `discardViandaAs()`, `discardIngredientAs()`) y los fixtures directos ya
+// cableados con `businessId` (`insertRecipeDirect()`, `insertProductionDirect()`).
+// Cada prueba contrasta HTTP contra la base (snapshots de ventas/descartes y
+// filas de producciones/lotes) para fijar solo la dimensión de aislamiento.
+
+async function getDashboardAs(
+  cookie: string,
+  query = ""
+): Promise<DashboardApi> {
+  const response = await apiWithCookie(cookie, `/api/dashboard${query}`);
+
+  expect(response.status).toBe(200);
+
+  return (await response.json()) as DashboardApi;
+}
+
+describe("API de dashboard: aislamiento entre negocios (E8.1.3)", () => {
+  it("las ventas, producción, descartes, compras y serie diaria de A solo suman sus propios movimientos", async () => {
+    const b = await seedSecondBusiness();
+    const period = "?from=2026-12-01&to=2026-12-31";
+
+    // ----- Negocio A: 1 kg = 10000 $/kg, receta de 1 kg por porción ---------
+    const aIngredient = await createIngredient({
+      name: "Pollo",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 100000,
+      purchaseDate: "2026-12-05",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    const aRecipe = await createRecipe("Guiso", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    const aProduced = await produce({
+      recipeId: aRecipe,
+      portions: 3,
+      producedAt: "2026-12-08T12:00:00.000Z",
+    });
+    // Venta individual (15000) + pack (20000): ambas de la misma variedad.
+    await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aRecipe, quantity: 1, unitPrice: 15000 },
+      ],
+    });
+    await sellPack({
+      soldAt: "2026-12-10T14:00:00.000Z",
+      lines: [
+        {
+          kind: "pack",
+          quantity: 1,
+          unitPrice: 20000,
+          description: "Combo A",
+          components: [{ recipeId: aRecipe, quantity: 1 }],
+        },
+      ],
+    });
+    const aLotId = (await lotsInFifoOrder(aIngredient))[0].id;
+    await discardVianda({
+      itemType: "vianda",
+      productionId: aProduced.production.id,
+      quantity: 1,
+      reason: "Vencida",
+      discardedAt: "2026-12-11T12:00:00.000Z",
+    });
+    await discardIngredient({
+      itemType: "ingredient",
+      ingredientId: aIngredient,
+      lotId: aLotId,
+      quantity: 1,
+      reason: "Humedad",
+      discardedAt: "2026-12-11T13:00:00.000Z",
+    });
+
+    // ----- Negocio B: misma variedad por nombre, 3000 $/kg, más ventas ------
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Pollo",
+      quantity: 10,
+      unit: "kg",
+      totalCost: 30000,
+      purchaseDate: "2026-12-06",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Guiso", bIngredient, 1, 1)
+    );
+    const bProduced = await produceAs(b.cookie, {
+      recipeId: bRecipe,
+      portions: 4,
+      producedAt: "2026-12-08T13:00:00.000Z",
+    });
+    await sellViandaAs(b.cookie, {
+      soldAt: "2026-12-10T15:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: bRecipe, quantity: 3, unitPrice: 12000 },
+      ],
+    });
+    const bLotId = (await lotsInFifoOrder(bIngredient))[0].id;
+    await discardViandaAs(b.cookie, {
+      itemType: "vianda",
+      productionId: bProduced.production.id,
+      quantity: 1,
+      reason: "Vencida",
+      discardedAt: "2026-12-11T15:00:00.000Z",
+    });
+    await discardIngredientAs(b.cookie, {
+      itemType: "ingredient",
+      ingredientId: bIngredient,
+      lotId: bLotId,
+      quantity: 1,
+      reason: "Humedad",
+      discardedAt: "2026-12-11T16:00:00.000Z",
+    });
+
+    // Las dos ventas de A y la de B conviven en la misma base.
+    expect(await countInTable("sales")).toBe(3);
+
+    const a = await getDashboard(period);
+
+    // Agregados históricos exactos de A.
+    expect(a.sales).toEqual({
+      count: 2,
+      totalAmount: 35000,
+      totalCost: 20000,
+      grossProfit: 15000,
+      marginPct: 42.86,
+      unitsSold: 2,
+    });
+    expect(a.production).toEqual({ count: 1, portions: 3, totalCost: 30000 });
+    expect(a.discards).toEqual({
+      count: 2,
+      totalLoss: 20000,
+      viandaLoss: 10000,
+      ingredientLoss: 10000,
+      discardedViandas: 1,
+    });
+    expect(a.purchases).toEqual({ totalCost: 100000 });
+    expect(a.afterDiscards).toBe(-5000);
+
+    // Sin doble conteo: lo agregado coincide con los snapshots de las ventas de
+    // A (incluido el pack, contado una sola vez).
+    const aSales = await listSalesApi();
+    expect(aSales).toHaveLength(2);
+    expect(a.sales.count).toBe(aSales.length);
+    expect(a.sales.totalAmount).toBe(
+      aSales.reduce((total, sale) => total + sale.totalAmount, 0)
+    );
+    expect(a.sales.totalCost).toBe(
+      aSales.reduce((total, sale) => total + sale.totalCost, 0)
+    );
+    expect(a.afterDiscards).toBe(a.sales.grossProfit - a.discards.totalLoss);
+
+    // Serie diaria: el día 2026-12-10 (ambas ventas de A) no suma la de B.
+    expect(a.dailySeries.find((entry) => entry.date === "2026-12-10")).toEqual({
+      date: "2026-12-10",
+      totalAmount: 35000,
+      totalCost: 20000,
+      gain: 15000,
+      salesCount: 2,
+    });
+    expect(
+      a.dailySeries.reduce((total, entry) => total + entry.totalAmount, 0)
+    ).toBe(a.sales.totalAmount);
+
+    // Control: B ve solo lo suyo, con números distintos.
+    const bDash = await getDashboardAs(b.cookie, period);
+    expect(bDash.sales).toEqual({
+      count: 1,
+      totalAmount: 36000,
+      totalCost: 9000,
+      grossProfit: 27000,
+      marginPct: 75,
+      unitsSold: 3,
+    });
+    expect(bDash.sales).not.toEqual(a.sales);
+    expect(bDash.production).toEqual({ count: 1, portions: 4, totalCost: 12000 });
+    expect(bDash.discards).toEqual({
+      count: 2,
+      totalLoss: 6000,
+      viandaLoss: 3000,
+      ingredientLoss: 3000,
+      discardedViandas: 1,
+    });
+    expect(bDash.purchases).toEqual({ totalCost: 30000 });
+    expect(bDash.afterDiscards).toBe(21000);
+    expect(
+      bDash.dailySeries.find((entry) => entry.date === "2026-12-10")
+    ).toEqual({
+      date: "2026-12-10",
+      totalAmount: 36000,
+      totalCost: 9000,
+      gain: 27000,
+      salesCount: 1,
+    });
+  });
+
+  it("topVarieties y varietyCosts de A solo muestran recetas de A aunque B tenga la homónima más vendida y más cara", async () => {
+    const b = await seedSecondBusiness();
+    const period = "?from=2026-12-01&to=2026-12-31";
+
+    // A: receta "Guiso" a 10000 $/porción; vende 1 unidad.
+    const aIngredient = await createIngredient({
+      name: "Guiso",
+      quantity: 10,
+      totalCost: 100000,
+      purchaseDate: "2026-12-05",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    const aRecipe = await createRecipe("Guiso", 1, [
+      { ingredientId: aIngredient, quantity: 1 },
+    ]);
+    await produce({
+      recipeId: aRecipe,
+      portions: 2,
+      producedAt: "2026-12-08T12:00:00.000Z",
+    });
+    await sellVianda({
+      soldAt: "2026-12-10T12:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: aRecipe, quantity: 1, unitPrice: 15000 },
+      ],
+    });
+
+    // B: receta homónima "Guiso", más vendida (5) y más cara (20000 $/porción).
+    const bIngredient = await createIngredientAs(b.cookie, {
+      name: "Guiso",
+      quantity: 10,
+      totalCost: 200000,
+      purchaseDate: "2026-12-06",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+    const bRecipe = await createRecipeAs(
+      b.cookie,
+      recipeBody("Guiso", bIngredient, 1, 1)
+    );
+    await produceAs(b.cookie, {
+      recipeId: bRecipe,
+      portions: 8,
+      producedAt: "2026-12-08T13:00:00.000Z",
+    });
+    await sellViandaAs(b.cookie, {
+      soldAt: "2026-12-10T13:00:00.000Z",
+      lines: [
+        { kind: "vianda", recipeId: bRecipe, quantity: 5, unitPrice: 12000 },
+      ],
+    });
+
+    const a = await getDashboard(period);
+    expect(a.topVarieties).toEqual([
+      { recipeId: aRecipe, recipeName: "Guiso", unitsSold: 1 },
+    ]);
+    expect(a.varietyCosts).toEqual([
+      {
+        recipeId: aRecipe,
+        recipeName: "Guiso",
+        unitsSold: 1,
+        totalCost: 10000,
+      },
+    ]);
+    // Los ids de la receta homónima de B nunca aparecen en el dashboard de A.
+    expect(a.topVarieties.some((variety) => variety.recipeId === bRecipe)).toBe(
+      false
+    );
+    expect(
+      a.varietyCosts.some((variety) => variety.recipeId === bRecipe)
+    ).toBe(false);
+
+    // Control: el dashboard de B sí trae su receta con sus propios números.
+    const bDash = await getDashboardAs(b.cookie, period);
+    expect(bDash.topVarieties).toEqual([
+      { recipeId: bRecipe, recipeName: "Guiso", unitsSold: 5 },
+    ]);
+    expect(bDash.varietyCosts).toEqual([
+      {
+        recipeId: bRecipe,
+        recipeName: "Guiso",
+        unitsSold: 5,
+        totalCost: 100000,
+      },
+    ]);
+    expect(bDash.topVarieties).not.toEqual(a.topVarieties);
+  });
+
+  it("el bloque actual (stock, valuación y conteos) de A ignora producciones, recetas e ingredientes homónimos de B", async () => {
+    const b = await seedSecondBusiness();
+    const emptyPeriod = "?from=2020-01-01&to=2020-01-02";
+
+    // A: 2 porciones a 500 $/porción y un ingrediente de 2000 $.
+    const aRecipe = await insertRecipeDirect("Vianda vigente", 1, 5, 1);
+    await insertProductionDirect({
+      recipeId: aRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 1000,
+      costPerPortion: 500,
+    });
+    await createIngredient({
+      name: "Inventario",
+      quantity: 2,
+      totalCost: 2000,
+      purchaseDate: "2026-12-05",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    // B: mismo nombre de receta/ingrediente, más stock y otro costo.
+    const bRecipe = await insertRecipeDirect(
+      "Vianda vigente",
+      1,
+      5,
+      1,
+      b.businessId
+    );
+    await insertProductionDirect({
+      recipeId: bRecipe,
+      portions: 3,
+      remainingPortions: 3,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: "2099-12-31",
+      totalCost: 2100,
+      costPerPortion: 700,
+      businessId: b.businessId,
+    });
+    await createIngredientAs(b.cookie, {
+      name: "Inventario",
+      quantity: 5,
+      totalCost: 10000,
+      purchaseDate: "2026-12-06",
+      expirationDate: "2099-12-31",
+      minStock: 0,
+    });
+
+    // El período no tiene movimientos para ninguno de los dos.
+    const a = await getDashboard(emptyPeriod);
+    expect(a.stock).toEqual({
+      viandasAvailable: 2,
+      viandasValue: 1000,
+      varietiesWithStock: 1,
+      inventoryValue: 2000,
+    });
+    expect(a.counts).toEqual({ ingredients: 1, recipes: 1, lowStockCount: 0 });
+    expect(a.sales.count).toBe(0);
+    expect(a.production.count).toBe(0);
+    expect(a.discards.count).toBe(0);
+    expect(a.purchases.totalCost).toBe(0);
+    expect(a.alerts.expiringViandas).toEqual([]);
+    expect(a.alerts.expiredViandasWithStock).toEqual([]);
+
+    // Control: B informa solo su propio stock y sus propios conteos.
+    const bDash = await getDashboardAs(b.cookie, emptyPeriod);
+    expect(bDash.stock).toEqual({
+      viandasAvailable: 3,
+      viandasValue: 2100,
+      varietiesWithStock: 1,
+      inventoryValue: 10000,
+    });
+    expect(bDash.counts).toEqual({
+      ingredients: 1,
+      recipes: 1,
+      lowStockCount: 0,
+    });
+    expect(a.stock).not.toEqual(bDash.stock);
+    expect(a.counts).not.toEqual({
+      ingredients: 2,
+      recipes: 2,
+      lowStockCount: 0,
+    });
+  });
+
+  it("las alertas de A (stock bajo, por vencer y vencidas con stock) solo listan filas de A", async () => {
+    const b = await seedSecondBusiness();
+    const today = todayInArgentina();
+    const yesterday = addDaysToDate(today, -1);
+    const inSevenDays = addDaysToDate(today, 7);
+    const emptyPeriod = "?from=2020-01-01&to=2020-01-02";
+
+    // A: stock bajo, lote por vencer y viandas por vencer/vencidas.
+    const aLow = await createIngredient({
+      name: "Aceite",
+      quantity: 1,
+      totalCost: 1000,
+      purchaseDate: "2026-12-01",
+      expirationDate: "2099-12-31",
+      minStock: 3,
+    });
+    const aExpiring = await createIngredient({
+      name: "Dulce",
+      quantity: 2,
+      totalCost: 2000,
+      purchaseDate: "2026-12-01",
+      expirationDate: inSevenDays,
+      minStock: 0,
+    });
+    const aExpiringLot = (await lotsInFifoOrder(aExpiring))[0].id;
+    const aExpiringRecipe = await insertRecipeDirect("Vianda por vencer", 1, 5, 1);
+    const aExpiringProduction = await insertProductionDirect({
+      recipeId: aExpiringRecipe,
+      portions: 1,
+      remainingPortions: 1,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: inSevenDays,
+      totalCost: 500,
+      costPerPortion: 500,
+    });
+    const aExpiredRecipe = await insertRecipeDirect("Vianda vencida", 1, 5, 1);
+    const aExpiredProduction = await insertProductionDirect({
+      recipeId: aExpiredRecipe,
+      portions: 2,
+      remainingPortions: 2,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: yesterday,
+      totalCost: 800,
+      costPerPortion: 400,
+    });
+
+    // B: homónimos con más stock, otra ventana y otra cantidad.
+    const bLow = await createIngredientAs(b.cookie, {
+      name: "Aceite",
+      quantity: 1,
+      totalCost: 500,
+      purchaseDate: "2026-12-01",
+      expirationDate: "2099-12-31",
+      minStock: 9,
+    });
+    const bExpiring = await createIngredientAs(b.cookie, {
+      name: "Dulce",
+      quantity: 3,
+      totalCost: 900,
+      purchaseDate: "2026-12-01",
+      expirationDate: inSevenDays,
+      minStock: 0,
+    });
+    const bExpiringLot = (await lotsInFifoOrder(bExpiring))[0].id;
+    const bExpiringRecipe = await insertRecipeDirect(
+      "Vianda por vencer",
+      1,
+      5,
+      1,
+      b.businessId
+    );
+    const bExpiringProduction = await insertProductionDirect({
+      recipeId: bExpiringRecipe,
+      portions: 4,
+      remainingPortions: 4,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: inSevenDays,
+      totalCost: 2000,
+      costPerPortion: 500,
+      businessId: b.businessId,
+    });
+    const bExpiredRecipe = await insertRecipeDirect(
+      "Vianda vencida",
+      1,
+      5,
+      1,
+      b.businessId
+    );
+    const bExpiredProduction = await insertProductionDirect({
+      recipeId: bExpiredRecipe,
+      portions: 5,
+      remainingPortions: 5,
+      producedAt: "2026-12-01T12:00:00.000Z",
+      expirationDate: yesterday,
+      totalCost: 2500,
+      costPerPortion: 500,
+      businessId: b.businessId,
+    });
+
+    const a = await getDashboard(emptyPeriod);
+
+    expect(a.alerts.lowStock).toEqual([
+      {
+        ingredientId: aLow,
+        name: "Aceite",
+        availableStock: 1,
+        minStock: 3,
+        unit: "kg",
+      },
+    ]);
+    expect(a.alerts.expiringIngredients).toEqual([
+      {
+        ingredientId: aExpiring,
+        name: "Dulce",
+        lotId: aExpiringLot,
+        remainingQuantity: 2,
+        unit: "kg",
+        expirationDate: inSevenDays,
+      },
+    ]);
+    expect(a.alerts.expiringViandas).toEqual([
+      {
+        productionId: aExpiringProduction,
+        recipeId: aExpiringRecipe,
+        recipeName: "Vianda por vencer",
+        remainingPortions: 1,
+        expirationDate: inSevenDays,
+      },
+    ]);
+    expect(a.alerts.expiredViandasWithStock).toEqual([
+      {
+        productionId: aExpiredProduction,
+        recipeId: aExpiredRecipe,
+        recipeName: "Vianda vencida",
+        remainingPortions: 2,
+        expirationDate: yesterday,
+      },
+    ]);
+    expect(a.counts).toEqual({ ingredients: 2, recipes: 2, lowStockCount: 1 });
+
+    // Ningún id de B se cuela en las alertas de A.
+    expect(a.alerts.lowStock.some((item) => item.ingredientId === bLow)).toBe(
+      false
+    );
+    expect(
+      a.alerts.expiringIngredients.some(
+        (item) => item.ingredientId === bExpiring || item.lotId === bExpiringLot
+      )
+    ).toBe(false);
+    expect(
+      a.alerts.expiringViandas.some(
+        (item) => item.productionId === bExpiringProduction
+      )
+    ).toBe(false);
+    expect(
+      a.alerts.expiredViandasWithStock.some(
+        (item) => item.productionId === bExpiredProduction
+      )
+    ).toBe(false);
+
+    // Control: B ve sus propias alertas.
+    const bDash = await getDashboardAs(b.cookie, emptyPeriod);
+    expect(bDash.alerts.lowStock.map((item) => item.ingredientId)).toEqual([bLow]);
+    expect(bDash.alerts.expiringViandas.map((item) => item.productionId)).toEqual(
+      [bExpiringProduction]
+    );
+    expect(
+      bDash.alerts.expiredViandasWithStock.map((item) => item.productionId)
+    ).toEqual([bExpiredProduction]);
+    expect(bDash.counts).toEqual({
+      ingredients: 2,
+      recipes: 2,
+      lowStockCount: 1,
+    });
+  });
+
+  it("una sesión válida sin negocio responde 403 en /api/dashboard", async () => {
+    const cookie = await seedSessionWithoutBusiness();
+
+    const response = await apiWithCookie(cookie, "/api/dashboard");
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: NO_BUSINESS_MESSAGE });
   });
 });
